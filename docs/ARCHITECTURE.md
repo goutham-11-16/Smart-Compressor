@@ -1,22 +1,16 @@
-# SmartCompress Architecture
+# SmartCompress Architecture (100% Pure Rust)
 
-SmartCompress is structured around a shared Rust core engine with native platform interfaces for Android, Windows, and Linux.
+The entire SmartCompress repository is implemented in **Rust** for maximum performance, memory safety, low binary footprint, and zero runtime bloat across desktop, mobile, and CLI.
 
 ## Layers
 
-1. **Platform Applications**
-   - **Android (`apps/android`)**: Native Kotlin + Jetpack Compose, using Storage Access Framework (SAF), WorkManager for background jobs, and a JNI/UniFFI bridge to the Rust core.
-   - **Desktop (`apps/desktop`)**: Tauri 2 + React + TypeScript targeting Windows (`.exe`/`.msi`) and Linux (`.deb`/AppImage).
+1. **Applications (`apps/`)**
+   - **`smartcompress-desktop`**: Native `eframe`/`egui` GPU-accelerated desktop app with an obsidian dark theme and background worker threads (`std::sync::mpsc`) so the UI never blocks during encoding.
+   - **`smartcompress-mobile`**: Pure-Rust `cdylib`/`rlib` exposing C-ABI JSON entrypoints (`sc_detect_encoders`, `sc_analyze_video`, `sc_start_compression`, `sc_free_string`).
+   - **`smartcompress` CLI**: Command-line frontend in `crates/smartcompress-core`.
 
 2. **Shared Rust Core (`crates/`)**
-   - `smartcompress-core`: Public API & pipeline orchestrator (`analyze_video`, `extract_metadata`, `create_manifest`, `estimate_compression`, `start_compression`, `cancel_compression`, `restore_metadata`, `verify_output`).
-   - `media-analyzer`: FFprobe inspection and input validation.
-   - `compression-engine`: Smart Auto strategy selector, Manual options, and FFmpeg runner.
-   - `metadata-engine`: Extraction (FFprobe + ExifTool), JSON manifest backup, and restoration.
-   - `quality-engine`: VMAF perceptual quality evaluation with SSIM/PSNR fallback.
-   - `job-manager`: Isolated per-job working directories, cancellation tokens, and cleanup.
-   - `hardware-detection`: Runtime tool & encoder discovery (NVENC, VAAPI, QSV, AMF, VideoToolbox, software).
-   - `verification-engine`: Post-compression integrity and metadata comparison report.
+   - `smartcompress-core`, `media-analyzer`, `compression-engine`, `metadata-engine`, `quality-engine`, `job-manager`, `hardware-detection`, `verification-engine`.
 
 3. **Core Architectural Rule**
    Never sacrifice the original recording date or silently sacrifice visual quality just to achieve a smaller file. Originals are never overwritten.

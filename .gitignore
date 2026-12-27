@@ -2,19 +2,6 @@
 /target/
 **/*.rs.bk
 
-# Node / Desktop
-apps/desktop/node_modules/
-apps/desktop/dist/
-apps/desktop/src-tauri/target/
-
-# Android
-apps/android/.gradle/
-apps/android/build/
-apps/android/*/build/
-apps/android/local.properties
-*.apk
-*.aab
-
 # SmartCompress runtime artifacts
 /jobs/
 /completed/
@@ -22,6 +9,7 @@ apps/android/local.properties
 *.metadata.json
 verification_report.json
 optimized_*.mp4
+gui_optimized*.mp4
 
 # Sample test videos generated locally
 tests/sample-videos/*.mp4

@@ -1,0 +1,13 @@
+[package]
+name = "smartcompress-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "smartcompress_mobile"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+smartcompress-core.workspace = true
+serde_json.workspace = true
