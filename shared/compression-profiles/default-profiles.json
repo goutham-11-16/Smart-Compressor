@@ -1,0 +1,43 @@
+{
+  "profiles": [
+    {
+      "id": "max_quality",
+      "name": "Maximum Quality",
+      "description": "Conservative compression targeting visually lossless output (VMAF 97+).",
+      "target_vmaf": 97.0,
+      "preferred_codec": "hevc",
+      "h264_crf": 18,
+      "hevc_crf": 20,
+      "av1_crf": 24,
+      "preset": "slow",
+      "copy_audio_when_compatible": true,
+      "fallback_audio_bitrate_kbps": 192
+    },
+    {
+      "id": "balanced",
+      "name": "Balanced",
+      "description": "Good quality with meaningful file size savings (VMAF 95+).",
+      "target_vmaf": 95.0,
+      "preferred_codec": "hevc",
+      "h264_crf": 22,
+      "hevc_crf": 24,
+      "av1_crf": 29,
+      "preset": "medium",
+      "copy_audio_when_compatible": true,
+      "fallback_audio_bitrate_kbps": 160
+    },
+    {
+      "id": "max_savings",
+      "name": "Maximum Savings",
+      "description": "More aggressive compression for maximum storage savings.",
+      "target_vmaf": 90.0,
+      "preferred_codec": "av1",
+      "h264_crf": 26,
+      "hevc_crf": 28,
+      "av1_crf": 34,
+      "preset": "medium",
+      "copy_audio_when_compatible": true,
+      "fallback_audio_bitrate_kbps": 128
+    }
+  ]
+}

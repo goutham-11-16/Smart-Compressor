@@ -1,0 +1,22 @@
+{
+  "version": "1.0",
+  "critical_fields": [
+    { "name": "creation_time", "ffmpeg_tag": "creation_time", "exiftool_tag": "Keys:CreationDate", "google_photos_relevant": true },
+    { "name": "com.apple.quicktime.creationdate", "ffmpeg_tag": "com.apple.quicktime.creationdate", "exiftool_tag": "QuickTime:CreationDate", "google_photos_relevant": true },
+    { "name": "orientation", "ffmpeg_tag": "rotate", "exiftool_tag": "Rotation", "google_photos_relevant": true },
+    { "name": "frame_rate", "ffmpeg_tag": null, "exiftool_tag": "VideoFrameRate", "google_photos_relevant": false },
+    { "name": "resolution", "ffmpeg_tag": null, "exiftool_tag": "ImageSize", "google_photos_relevant": false },
+    { "name": "hdr_color_profile", "ffmpeg_tag": "color_primaries", "exiftool_tag": null, "google_photos_relevant": false }
+  ],
+  "high_priority_fields": [
+    { "name": "gps_coordinates", "ffmpeg_tag": "location", "exiftool_tag": "Keys:GPSCoordinates", "google_photos_relevant": true },
+    { "name": "camera_make", "ffmpeg_tag": "com.apple.quicktime.make", "exiftool_tag": "Keys:Make", "google_photos_relevant": false },
+    { "name": "camera_model", "ffmpeg_tag": "com.apple.quicktime.model", "exiftool_tag": "Keys:Model", "google_photos_relevant": false },
+    { "name": "original_filename", "ffmpeg_tag": "title", "exiftool_tag": null, "google_photos_relevant": false }
+  ],
+  "preservation_levels": {
+    "full": "Keep all supported metadata, including recording time, timezone, GPS, and camera tags.",
+    "compatible": "Keep fields supported by the target container and commonly read by photo libraries.",
+    "best_effort": "Restore all available fields and explicitly report any fields that could not be preserved."
+  }
+}

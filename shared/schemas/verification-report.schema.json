@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SmartCompress Verification Report",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "job_id",
+    "verified_at",
+    "passed",
+    "source_size_bytes",
+    "output_size_bytes",
+    "savings_percent",
+    "checks"
+  ],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "job_id": { "type": "string" },
+    "verified_at": { "type": "string", "format": "date-time" },
+    "passed": { "type": "boolean" },
+    "source_size_bytes": { "type": "integer" },
+    "output_size_bytes": { "type": "integer" },
+    "savings_percent": { "type": "number" },
+    "encoding_time_ms": { "type": "integer" },
+    "quality_metric": { "type": ["object", "null"] },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["field", "status"],
+        "properties": {
+          "field": { "type": "string" },
+          "expected": { "type": ["string", "null"] },
+          "actual": { "type": ["string", "null"] },
+          "status": { "type": "string", "enum": ["preserved", "modified", "missing", "warning", "failed"] },
+          "message": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

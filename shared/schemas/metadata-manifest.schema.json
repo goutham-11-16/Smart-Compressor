@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SmartCompress Metadata Manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "source_file",
+    "extracted_at",
+    "preservation_level",
+    "timestamps",
+    "media_properties",
+    "sources"
+  ],
+  "properties": {
+    "schema_version": { "type": "string" },
+    "source_file": { "type": "string" },
+    "original_filename": { "type": "string" },
+    "extracted_at": { "type": "string", "format": "date-time" },
+    "preservation_level": { "type": "string", "enum": ["full", "compatible", "best_effort"] },
+    "timestamps": {
+      "type": "object",
+      "properties": {
+        "creation_time": { "type": ["string", "null"] },
+        "quicktime_creation_date": { "type": ["string", "null"] },
+        "media_create_date": { "type": ["string", "null"] },
+        "track_create_date": { "type": ["string", "null"] },
+        "timezone_offset": { "type": ["string", "null"] },
+        "filesystem_modified": { "type": ["string", "null"] }
+      }
+    },
+    "gps": {
+      "type": ["object", "null"],
+      "properties": {
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "altitude": { "type": ["number", "null"] },
+        "raw_iso6709": { "type": ["string", "null"] }
+      }
+    },
+    "camera": {
+      "type": "object",
+      "properties": {
+        "make": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"] },
+        "software": { "type": ["string", "null"] }
+      }
+    },
+    "media_properties": {
+      "type": "object",
+      "properties": {
+        "width": { "type": "integer" },
+        "height": { "type": "integer" },
+        "frame_rate": { "type": "number" },
+        "duration_seconds": { "type": "number" },
+        "rotation": { "type": "integer" },
+        "is_hdr": { "type": "boolean" },
+        "color_primaries": { "type": ["string", "null"] },
+        "color_transfer": { "type": ["string", "null"] },
+        "color_space": { "type": ["string", "null"] },
+        "pix_fmt": { "type": ["string", "null"] }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

@@ -1,0 +1,37 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Node / Desktop
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+
+# Android
+apps/android/.gradle/
+apps/android/build/
+apps/android/*/build/
+apps/android/local.properties
+*.apk
+*.aab
+
+# SmartCompress runtime artifacts
+/jobs/
+/completed/
+/logs/
+*.metadata.json
+verification_report.json
+optimized_*.mp4
+
+# Sample test videos generated locally
+tests/sample-videos/*.mp4
+tests/sample-videos/*.mov
+tests/sample-videos/*.mkv
+tests/sample-videos/*.webm
+tests/sample-videos/jobs/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/smartcompress-core",
+    "crates/media-analyzer",
+    "crates/compression-engine",
+    "crates/metadata-engine",
+    "crates/quality-engine",
+    "crates/job-manager",
+    "crates/hardware-detection",
+    "crates/verification-engine",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["SmartCompress Contributors"]
+repository = "https://github.com/goutham-11-16/Smart-Compressor"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+tokio = { version = "1.42", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.5", features = ["derive"] }
+which = "7.0"
+tempfile = "3.14"
+
+media-analyzer = { path = "crates/media-analyzer" }
+compression-engine = { path = "crates/compression-engine" }
+metadata-engine = { path = "crates/metadata-engine" }
+quality-engine = { path = "crates/quality-engine" }
+job-manager = { path = "crates/job-manager" }
+hardware-detection = { path = "crates/hardware-detection" }
+verification-engine = { path = "crates/verification-engine" }
+smartcompress-core = { path = "crates/smartcompress-core" }
