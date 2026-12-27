@@ -23,3 +23,6 @@ compression-engine.workspace = true
 quality-engine.workspace = true
 verification-engine.workspace = true
 job-manager.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
