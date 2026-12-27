@@ -136,8 +136,8 @@ pub fn verify_output(
     match source_manifest.timestamps.best_recording_timestamp() {
         Some(expected_ts) => match output_manifest.timestamps.best_recording_timestamp() {
             Some(actual_ts) => {
-                let date_match = expected_ts.chars().take(10).collect::<String>()
-                    == actual_ts.chars().take(10).collect::<String>();
+                let norm = |s: &str| s.chars().take(10).collect::<String>().replace(':', "-");
+                let date_match = norm(expected_ts) == norm(actual_ts);
                 checks.push(VerificationCheck {
                     field: "recording_timestamp".to_string(),
                     expected: Some(expected_ts.to_string()),

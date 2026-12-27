@@ -1,0 +1,117 @@
+{
+  "job_id": "job_5947a65348c34d0db03e89260da3a33c",
+  "output_video_path": "tests/sample-videos/optimized_1080p_sdr.mp4",
+  "metadata_manifest_path": "tests/sample-videos/optimized_1080p_sdr.metadata.json",
+  "verification_report_path": "tests/sample-videos/verification_report.json",
+  "strategy": {
+    "codec": "hevc",
+    "encoder_name": "libx265",
+    "is_hardware": false,
+    "crf": 24,
+    "target_bitrate_kbps": null,
+    "preset": "medium",
+    "preserve_hdr": false,
+    "copy_audio": true,
+    "audio_bitrate_kbps": 160,
+    "max_width": null,
+    "max_height": null,
+    "max_fps": null,
+    "already_efficient_warning": null,
+    "reason": "Smart Auto (Balanced) selected libx265 for 1920x1080 h264 source (11.3 Mbps)."
+  },
+  "restore_result": {
+    "method": "exiftool",
+    "applied_fields": [
+      "creation_date",
+      "gps",
+      "camera_make",
+      "camera_model"
+    ],
+    "warnings": []
+  },
+  "report": {
+    "schema_version": "1.0",
+    "job_id": "job_5947a65348c34d0db03e89260da3a33c",
+    "verified_at": "2026-12-27T09:14:38.925307387Z",
+    "passed": true,
+    "source_file": "tests/sample-videos/sample_1080p_sdr.mp4",
+    "output_file": "tests/sample-videos/optimized_1080p_sdr.mp4",
+    "source_size_bytes": 5634044,
+    "output_size_bytes": 3776551,
+    "savings_percent": 32.96908934328522,
+    "encoding_time_ms": 4538,
+    "quality_metric": {
+      "metric": "ssim",
+      "score": 0.996139,
+      "target_score": 0.95,
+      "sample_seconds": 4.0,
+      "meets_target": true,
+      "summary": "SSIM 0.9961 (libvmaf unavailable; fallback metric)"
+    },
+    "checks": [
+      {
+        "field": "duration",
+        "expected": "4.00s",
+        "actual": "4.00s",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "resolution",
+        "expected": "1920x1080",
+        "actual": "1920x1080",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "frame_rate",
+        "expected": "30.00 fps",
+        "actual": "30.00 fps",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "orientation",
+        "expected": "0°",
+        "actual": "0°",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "hdr_color_profile",
+        "expected": "SDR",
+        "actual": "SDR",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "audio",
+        "expected": "1 stream(s)",
+        "actual": "1 stream(s)",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "recording_timestamp",
+        "expected": "2023-07-15T14:30:00+05:30",
+        "actual": "2023-07-15T14:30:00+0530",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "gps_coordinates",
+        "expected": "12.9716, 77.5946",
+        "actual": "12.9716, 77.5946",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "visual_quality",
+        "expected": "0.95",
+        "actual": "1.00",
+        "status": "preserved",
+        "message": "SSIM 0.9961 (libvmaf unavailable; fallback metric)"
+      }
+    ]
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "job_id": "job_a92fd4e8e2a3494a9a02418694099b3a",
+  "output_video_path": "tests/sample-videos/optimized_720p_hdr.mp4",
+  "metadata_manifest_path": "tests/sample-videos/optimized_720p_hdr.metadata.json",
+  "verification_report_path": "tests/sample-videos/verification_report.json",
+  "strategy": {
+    "codec": "hevc",
+    "encoder_name": "libx265",
+    "is_hardware": false,
+    "crf": 20,
+    "target_bitrate_kbps": null,
+    "preset": "slow",
+    "preserve_hdr": true,
+    "copy_audio": true,
+    "audio_bitrate_kbps": 192,
+    "max_width": null,
+    "max_height": null,
+    "max_fps": null,
+    "already_efficient_warning": null,
+    "reason": "Smart Auto (MaxQuality) selected libx265 to preserve HDR/10-bit color metadata."
+  },
+  "restore_result": {
+    "method": "exiftool",
+    "applied_fields": [
+      "creation_date"
+    ],
+    "warnings": []
+  },
+  "report": {
+    "schema_version": "1.0",
+    "job_id": "job_a92fd4e8e2a3494a9a02418694099b3a",
+    "verified_at": "2026-12-27T09:14:46.783613148Z",
+    "passed": true,
+    "source_file": "tests/sample-videos/sample_720p_hdr.mp4",
+    "output_file": "tests/sample-videos/optimized_720p_hdr.mp4",
+    "source_size_bytes": 2119428,
+    "output_size_bytes": 1685300,
+    "savings_percent": 20.483262465155693,
+    "encoding_time_ms": 5998,
+    "quality_metric": {
+      "metric": "ssim",
+      "score": 0.997356,
+      "target_score": 0.95,
+      "sample_seconds": 3.0,
+      "meets_target": true,
+      "summary": "SSIM 0.9974 (libvmaf unavailable; fallback metric)"
+    },
+    "checks": [
+      {
+        "field": "duration",
+        "expected": "3.00s",
+        "actual": "3.00s",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "resolution",
+        "expected": "1280x720",
+        "actual": "1280x720",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "frame_rate",
+        "expected": "30.00 fps",
+        "actual": "30.00 fps",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "orientation",
+        "expected": "0°",
+        "actual": "0°",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "hdr_color_profile",
+        "expected": "HDR",
+        "actual": "HDR",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "audio",
+        "expected": "0 stream(s)",
+        "actual": "0 stream(s)",
+        "status": "preserved",
+        "message": null
+      },
+      {
+        "field": "recording_timestamp",
+        "expected": "2024-11-20T18:15:00.000000Z",
+        "actual": "2024:11:20 18:15:00.000000Z",
+        "status": "warning",
+        "message": "Recording date differs between source and output."
+      },
+      {
+        "field": "visual_quality",
+        "expected": "0.95",
+        "actual": "1.00",
+        "status": "preserved",
+        "message": "SSIM 0.9974 (libvmaf unavailable; fallback metric)"
+      }
+    ]
+  }
+}
