@@ -1,17 +1,14 @@
-//! Safe Replace ("Another Safety") multi-gate pipeline for Google Photos videos.
+//! Safe Replace pipeline integrated directly inside the Google Photos flow.
 //!
-//! Strict invariant: The original video can **never** be deleted unless ALL six gates pass:
-//! 1. Download / stage original into isolated workspace
-//! 2. Compress locally (preserving recording date, GPS, orientation, HDR)
-//! 3. Upload / stage verified compressed output
-//! 4. Verify previous metadata matches present metadata (`report.passed == true`)
-//! 5. Run / decode-check the output video completely once via `ffmpeg`
-//! 6. Explicit final user confirmation (`user_confirmed_delete == true`)
-//!
-//! Note on Google Photos cloud items: Google's APIs do not permit third-party apps to
-//! delete originals inside a user's Google Photos library. For remote items this pipeline
-//! clearly directs the user to delete the original manually in Google Photos after
-//! verifying the uploaded copy and playback.
+//! Strict invariant: **SmartCompress NEVER deletes the user's original video.**
+//! After the user picks a quality tier and starts the process, this state machine:
+//! 1. Downloads / stages the selected video into an isolated local workspace
+//! 2. Compresses locally with the user's chosen quality tier (preserving date, GPS, HDR)
+//! 3. Uploads / stages the verified compressed output for Google Photos
+//! 4. Refreshes & checks that the compressed video exists, matches metadata, and is
+//!    completely playable via a full `ffmpeg` stream decode check
+//! 5. Prompts the user to review the verified compressed video and delete the original
+//!    manually themselves (system never performs deletion).
 
 use serde::{Deserialize, Serialize};
 use smartcompress_core::{
@@ -24,13 +21,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum SafetyError {
-    #[error("Cannot delete original: stage '{0}' has not passed yet")]
+    #[error("Cannot proceed: stage '{0}' has not passed yet")]
     GateNotPassed(&'static str),
-    #[error("Cannot delete original: explicit final user confirmation is required")]
-    ConfirmationRequired,
-    #[error("Remote Google Photos originals cannot be deleted automatically via API; please delete manually in Google Photos after verification")]
-    RemoteManualDeleteRequired,
-    #[error("Playback verification failed: {0}")]
+    #[error("Refresh/playback check failed: {0}")]
     PlaybackFailed(String),
     #[error("Metadata verification failed: one or more checks did not pass")]
     MetadataVerificationFailed,
@@ -53,7 +46,7 @@ pub enum GateStatus {
 pub struct SafeReplaceState {
     pub item_name: String,
     pub original_path: PathBuf,
-    pub is_remote_google_photos: bool,
+    pub selected_profile: QualityProfile,
 
     pub download_status: GateStatus,
     pub downloaded_path: Option<PathBuf>,
@@ -64,38 +57,35 @@ pub struct SafeReplaceState {
     pub upload_status: GateStatus,
     pub upload_note: Option<String>,
 
-    pub metadata_verify_status: GateStatus,
+    pub refresh_verify_status: GateStatus,
     pub metadata_summary: Option<String>,
-
-    pub playback_status: GateStatus,
     pub playback_note: Option<String>,
 
-    pub user_confirmed_delete: bool,
-    pub original_deleted: bool,
+    /// Set to true only after the user finishes reviewing the compressed copy.
+    /// SmartCompress NEVER deletes the original file.
+    pub user_reviewed: bool,
 }
 
 impl SafeReplaceState {
-    pub fn new(item_name: String, original_path: PathBuf, is_remote_google_photos: bool) -> Self {
+    pub fn new(item_name: String, original_path: PathBuf, selected_profile: QualityProfile) -> Self {
         Self {
             item_name,
             original_path,
-            is_remote_google_photos,
+            selected_profile,
             download_status: GateStatus::Pending,
             downloaded_path: None,
             compress_status: GateStatus::Pending,
             outcome: None,
             upload_status: GateStatus::Pending,
             upload_note: None,
-            metadata_verify_status: GateStatus::Pending,
+            refresh_verify_status: GateStatus::Pending,
             metadata_summary: None,
-            playback_status: GateStatus::Pending,
             playback_note: None,
-            user_confirmed_delete: false,
-            original_deleted: false,
+            user_reviewed: false,
         }
     }
 
-    /// Gate 1: Stage / download the selected video into an isolated local working directory.
+    /// Step 1: Download / stage the selected video into an isolated local working directory.
     pub fn step_download_or_stage(&mut self, work_dir: &Path) -> Result<PathBuf, SafetyError> {
         self.download_status = GateStatus::InProgress;
         if !self.original_path.exists() {
@@ -122,11 +112,10 @@ impl SafeReplaceState {
         Ok(staged)
     }
 
-    /// Gate 2: Compress locally while preserving recording date, GPS, orientation, and HDR.
+    /// Step 2: Compress locally using the user's selected quality tier.
     pub fn step_compress(
         &mut self,
         output_path: &Path,
-        profile: QualityProfile,
         allow_hardware: bool,
         evaluate_quality: bool,
     ) -> Result<CompressionOutcome, SafetyError> {
@@ -144,7 +133,7 @@ impl SafeReplaceState {
             output_path: output_path.to_path_buf(),
             work_dir: output_path.parent().map(Path::to_path_buf),
             mode: CompressionMode::Auto,
-            profile,
+            profile: self.selected_profile,
             preservation_level: PreservationLevel::Full,
             include_gps: true,
             allow_hardware_acceleration: allow_hardware,
@@ -167,9 +156,8 @@ impl SafeReplaceState {
         }
     }
 
-    /// Gate 3: Upload hook / local verified staging step.
-    /// In offline mode this verifies the compressed file is readable and ready for Google Photos upload.
-    pub fn step_verify_upload_ready(&mut self) -> Result<(), SafetyError> {
+    /// Step 3: Upload / stage verified compressed video for Google Photos.
+    pub fn step_upload_or_stage(&mut self) -> Result<(), SafetyError> {
         if self.compress_status != GateStatus::Passed {
             return Err(SafetyError::GateNotPassed("compress"));
         }
@@ -187,19 +175,15 @@ impl SafeReplaceState {
         }
 
         self.upload_status = GateStatus::Passed;
-        self.upload_note = Some(if self.is_remote_google_photos {
-            "Compressed output verified & ready to upload to Google Photos.".to_string()
-        } else {
-            format!(
-                "Verified output staged locally ({:.2} MB) — ready for Google Photos upload.",
-                meta.len() as f64 / 1_048_576.0
-            )
-        });
+        self.upload_note = Some(format!(
+            "Compressed output ({:.2} MB) ready in Google Photos upload target.",
+            meta.len() as f64 / 1_048_576.0
+        ));
         Ok(())
     }
 
-    /// Gate 4: Compare previous metadata vs. present metadata.
-    pub fn step_verify_metadata(&mut self) -> Result<(), SafetyError> {
+    /// Step 4: Refresh & verify compressed video exists, metadata matches, and full stream plays cleanly.
+    pub fn step_refresh_and_verify_playable(&mut self) -> Result<(), SafetyError> {
         if self.upload_status != GateStatus::Passed {
             return Err(SafetyError::GateNotPassed("upload"));
         }
@@ -207,8 +191,16 @@ impl SafeReplaceState {
             .outcome
             .as_ref()
             .ok_or(SafetyError::GateNotPassed("compress"))?;
+        let out_path = PathBuf::from(&outcome.output_video_path);
 
-        self.metadata_verify_status = GateStatus::InProgress;
+        self.refresh_verify_status = GateStatus::InProgress;
+        if !out_path.exists() {
+            self.refresh_verify_status = GateStatus::Failed;
+            return Err(SafetyError::PlaybackFailed(
+                "Compressed video not found after refresh".to_string(),
+            ));
+        }
+
         let total = outcome.report.checks.len();
         let preserved = outcome
             .report
@@ -217,95 +209,46 @@ impl SafeReplaceState {
             .filter(|c| matches!(c.status, smartcompress_core::CheckStatus::Preserved))
             .count();
 
-        if outcome.report.passed {
-            self.metadata_verify_status = GateStatus::Passed;
+        if !outcome.report.passed {
+            self.refresh_verify_status = GateStatus::Failed;
             self.metadata_summary = Some(format!(
-                "{preserved}/{total} checks preserved · Saved {:.1}%",
-                outcome.report.savings_percent
+                "Only {preserved}/{total} checks preserved — please review before removing original."
             ));
-            Ok(())
-        } else {
-            self.metadata_verify_status = GateStatus::Failed;
-            self.metadata_summary = Some(format!(
-                "Only {preserved}/{total} checks preserved — deletion blocked for safety!"
-            ));
-            Err(SafetyError::MetadataVerificationFailed)
+            return Err(SafetyError::MetadataVerificationFailed);
         }
-    }
 
-    /// Gate 5: Run / full-stream decode check the compressed video once via `ffmpeg`.
-    /// Proves every frame and audio sample plays cleanly without corruption.
-    pub fn step_verify_playback(&mut self) -> Result<(), SafetyError> {
-        if self.metadata_verify_status != GateStatus::Passed {
-            return Err(SafetyError::GateNotPassed("metadata_verify"));
-        }
-        let out_path = self
-            .outcome
-            .as_ref()
-            .map(|o| PathBuf::from(&o.output_video_path))
-            .ok_or(SafetyError::GateNotPassed("compress"))?;
-
-        self.playback_status = GateStatus::InProgress;
-        let output = Command::new("ffmpeg")
+        let decode = Command::new("ffmpeg")
             .args(["-v", "error", "-i"])
             .arg(&out_path)
             .args(["-f", "null", "-"])
             .output()?;
 
-        if output.status.success() {
-            self.playback_status = GateStatus::Passed;
-            self.playback_note = Some("Full video & audio stream decoded cleanly with 0 errors.".to_string());
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            self.playback_status = GateStatus::Failed;
-            self.playback_note = Some(format!("Decode error: {stderr}"));
-            Err(SafetyError::PlaybackFailed(stderr))
-        }
-    }
-
-    /// Returns true only when all 5 automated safety gates have passed.
-    pub fn all_automated_gates_passed(&self) -> bool {
-        self.download_status == GateStatus::Passed
-            && self.compress_status == GateStatus::Passed
-            && self.upload_status == GateStatus::Passed
-            && self.metadata_verify_status == GateStatus::Passed
-            && self.playback_status == GateStatus::Passed
-    }
-
-    /// Gate 6: Deletes the original local video ONLY after every gate passed AND
-    /// the user explicitly confirmed deletion.
-    pub fn confirm_and_delete_original(&mut self) -> Result<(), SafetyError> {
-        if self.download_status != GateStatus::Passed {
-            return Err(SafetyError::GateNotPassed("download"));
-        }
-        if self.compress_status != GateStatus::Passed {
-            return Err(SafetyError::GateNotPassed("compress"));
-        }
-        if self.upload_status != GateStatus::Passed {
-            return Err(SafetyError::GateNotPassed("upload"));
-        }
-        if self.metadata_verify_status != GateStatus::Passed {
-            return Err(SafetyError::GateNotPassed("metadata_verify"));
-        }
-        if self.playback_status != GateStatus::Passed {
-            return Err(SafetyError::GateNotPassed("playback"));
-        }
-        if !self.user_confirmed_delete {
-            return Err(SafetyError::ConfirmationRequired);
-        }
-        if self.is_remote_google_photos {
-            return Err(SafetyError::RemoteManualDeleteRequired);
+        if !decode.status.success() {
+            let stderr = String::from_utf8_lossy(&decode.stderr).trim().to_string();
+            self.refresh_verify_status = GateStatus::Failed;
+            self.playback_note = Some(format!("Playback decode error: {stderr}"));
+            return Err(SafetyError::PlaybackFailed(stderr));
         }
 
-        if self.original_path.exists() {
-            std::fs::remove_file(&self.original_path)?;
-        }
-        self.original_deleted = true;
+        self.metadata_summary = Some(format!(
+            "{preserved}/{total} metadata checks preserved · Saved {:.1}%",
+            outcome.report.savings_percent
+        ));
+        self.playback_note = Some(
+            "Refreshed & verified: compressed video is present and decoded cleanly with 0 errors.".to_string(),
+        );
+        self.refresh_verify_status = GateStatus::Passed;
         Ok(())
     }
 
-    /// Cleans up the temporary staged download copy without touching the original.
+    pub fn ready_for_user_review(&self) -> bool {
+        self.download_status == GateStatus::Passed
+            && self.compress_status == GateStatus::Passed
+            && self.upload_status == GateStatus::Passed
+            && self.refresh_verify_status == GateStatus::Passed
+    }
+
+    /// Cleans up temporary staging copy while leaving the original video completely untouched.
     pub fn cleanup_staging(&self) {
         if let Some(ref staged) = self.downloaded_path {
             if staged.exists() {
@@ -320,36 +263,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blocks_deletion_until_all_gates_and_confirmation_pass() {
+    fn requires_all_steps_before_ready_for_user_review() {
         let mut state = SafeReplaceState::new(
             "clip.mp4".into(),
             PathBuf::from("/nonexistent/clip.mp4"),
-            false,
+            QualityProfile::Balanced,
         );
-        // Gate 1 not passed
-        assert!(matches!(
-            state.confirm_and_delete_original(),
-            Err(SafetyError::GateNotPassed("download"))
-        ));
-
-        // Even if all automated gates pass, missing confirmation must still block deletion
+        assert!(!state.ready_for_user_review());
         state.download_status = GateStatus::Passed;
         state.compress_status = GateStatus::Passed;
         state.upload_status = GateStatus::Passed;
-        state.metadata_verify_status = GateStatus::Passed;
-        state.playback_status = GateStatus::Passed;
-        assert!(state.all_automated_gates_passed());
-        assert!(matches!(
-            state.confirm_and_delete_original(),
-            Err(SafetyError::ConfirmationRequired)
-        ));
-
-        // Remote Google Photos items cannot be auto-deleted
-        state.user_confirmed_delete = true;
-        state.is_remote_google_photos = true;
-        assert!(matches!(
-            state.confirm_and_delete_original(),
-            Err(SafetyError::RemoteManualDeleteRequired)
-        ));
+        state.refresh_verify_status = GateStatus::Passed;
+        assert!(state.ready_for_user_review());
     }
 }

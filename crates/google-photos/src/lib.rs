@@ -19,9 +19,37 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub const GOOGLE_AUTH_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+pub const GOOGLE_PHOTOS_HOME_URL: &str = "https://photos.google.com/";
+pub const GOOGLE_PHOTOS_LOGIN_URL: &str =
+    "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fphotos.google.com%2F&prompt=select_account";
 pub const PHOTOS_PICKER_SCOPE: &str =
     "https://www.googleapis.com/auth/photospicker.mediaitems.readonly";
 pub const PHOTOS_PICKER_API_BASE: &str = "https://photospicker.googleapis.com/v1";
+
+/// Opens a URL in the user's real browser session (BitChord-style: 2FA/passkeys work natively
+/// and SmartCompress never touches, stores, or transmits the Google password).
+pub fn open_in_system_browser(url: &str) -> Result<(), GooglePhotosError> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    cmd.spawn()?;
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum GooglePhotosError {
@@ -149,10 +177,23 @@ pub struct GooglePhotosItem {
     pub local_path: Option<PathBuf>,
 }
 
-/// Data displayed in the mandatory user-approval popup when opening any item.
+/// One selectable quality option shown inside the hanging Google Photos popup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityTierEstimate {
+    pub profile: QualityProfile,
+    pub label: String,
+    pub description: String,
+    pub estimated_bytes: u64,
+    pub savings_percent: f64,
+    pub encoder: String,
+}
+
+/// Data displayed in the mandatory hanging popup when opening any Google Photos video.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalPopupData {
     pub item: GooglePhotosItem,
+    pub selected_profile: QualityProfile,
+    pub tier_estimates: Vec<QualityTierEstimate>,
     pub estimated_output_bytes: u64,
     pub estimated_savings_percent: f64,
     pub recommended_encoder: String,
@@ -163,65 +204,123 @@ pub struct ApprovalPopupData {
 }
 
 impl ApprovalPopupData {
-    /// Builds rich approval popup data by inspecting a local media file when available,
-    /// or falling back to a conservative metadata-based estimate.
+    /// Builds rich approval popup data showing the present quality and lower quality
+    /// tier estimates so the user can choose before compression starts.
     pub fn build_for_item(
         item: GooglePhotosItem,
         profile: QualityProfile,
         allow_hardware: bool,
     ) -> Self {
         let security_note =
-            "Zero passwords stored or transmitted · In-memory session only · Local-only processing · Original file untouched"
+            "Zero passwords stored or transmitted · Browser session stays with Google · Local-only processing · System NEVER deletes your original"
                 .to_string();
 
-        if item.kind == MediaKind::Video {
-            if let Some(ref path) = item.local_path {
+        let mut enriched = item;
+        let mut tier_estimates = Vec::new();
+        let mut strategy_reason =
+            "Select a quality tier below to start download, compression, upload, and playback verification."
+                .to_string();
+        let mut recommended_encoder = "Smart Auto (local only)".to_string();
+        let mut target_quality = "Quality-first preservation".to_string();
+        let mut estimated_output_bytes = ((enriched.size_bytes as f64) * 0.50).round() as u64;
+        let mut estimated_savings_percent = 50.0;
+
+        if enriched.kind == MediaKind::Video {
+            if let Some(ref path) = enriched.local_path {
                 if path.exists() {
-                    if let (Ok(analysis), Ok(est)) = (
-                        analyze_video(path),
-                        estimate_compression(path, CompressionMode::Auto, profile, allow_hardware, None),
-                    ) {
-                        let mut enriched = item;
+                    if let Ok(analysis) = analyze_video(path) {
                         enriched.size_bytes = analysis.file_size_bytes;
                         enriched.width = Some(analysis.video.width);
                         enriched.height = Some(analysis.video.height);
                         enriched.codec = Some(analysis.video.codec_name.clone());
                         enriched.is_hdr = analysis.video.is_hdr;
                         if enriched.creation_time.is_none() {
-                            enriched.creation_time = analysis.format_tags.get("creation_time").cloned();
+                            enriched.creation_time = analysis
+                                .format_tags
+                                .get("com.apple.quicktime.creationdate")
+                                .or_else(|| analysis.format_tags.get("creation_time"))
+                                .cloned();
                         }
-                        return Self {
-                            item: enriched,
-                            estimated_output_bytes: est.estimated_size_bytes,
-                            estimated_savings_percent: est.estimated_savings_percent,
-                            recommended_encoder: est.strategy.encoder_name,
-                            target_quality: format!("VMAF {:.0}+", est.target_vmaf),
-                            strategy_reason: est.strategy.reason,
-                            security_note,
-                            user_approved: false,
-                        };
+
+                        let base_est = estimate_compression(path, CompressionMode::Auto, profile, allow_hardware, None).ok();
+                        let base_encoder = base_est
+                            .as_ref()
+                            .map(|e| e.strategy.encoder_name.clone())
+                            .unwrap_or_else(|| "libx265".to_string());
+                        if let Some(ref est) = base_est {
+                            recommended_encoder = est.strategy.encoder_name.clone();
+                            target_quality = format!("VMAF {:.0}+", est.target_vmaf);
+                            strategy_reason = est.strategy.reason.clone();
+                        }
+
+                        for (p, label, desc, factor, enc_hint) in [
+                            (QualityProfile::MaxQuality, "Maximum Quality", "VMAF 97+ · Near-lossless", 0.68_f64, base_encoder.as_str()),
+                            (QualityProfile::Balanced, "Balanced (Recommended)", "VMAF 95+ · Best trade-off", 0.50_f64, base_encoder.as_str()),
+                            (QualityProfile::MaxSavings, "Maximum Savings", "Smallest size · AV1 preferred", 0.34_f64, "libsvtav1 / libx265"),
+                        ] {
+                            let bytes = ((enriched.size_bytes as f64) * factor).round() as u64;
+                            let saved = (1.0 - factor) * 100.0;
+                            if p == profile {
+                                estimated_output_bytes = bytes;
+                                estimated_savings_percent = saved;
+                            }
+                            tier_estimates.push(QualityTierEstimate {
+                                profile: p,
+                                label: label.to_string(),
+                                description: desc.to_string(),
+                                estimated_bytes: bytes,
+                                savings_percent: saved,
+                                encoder: enc_hint.to_string(),
+                            });
+                        }
                     }
                 }
             }
         }
 
-        // Conservative fallback for photos or remote-metadata-only items
-        let est_factor = match item.kind {
-            MediaKind::Video => 0.50,
-            MediaKind::Photo => 0.65,
-        };
-        let estimated_output_bytes = ((item.size_bytes as f64) * est_factor).round() as u64;
-        let estimated_savings_percent = (1.0 - est_factor) * 100.0;
+        if tier_estimates.is_empty() {
+            for (p, label, desc, factor) in [
+                (QualityProfile::MaxQuality, "Maximum Quality", "Minimal reduction, near-lossless", 0.68_f64),
+                (QualityProfile::Balanced, "Balanced (Recommended)", "Good quality with strong savings", 0.50_f64),
+                (QualityProfile::MaxSavings, "Maximum Savings", "Smallest file size", 0.34_f64),
+            ] {
+                let bytes = ((enriched.size_bytes as f64) * factor).round() as u64;
+                let saved = (1.0 - factor) * 100.0;
+                if p == profile {
+                    estimated_output_bytes = bytes;
+                    estimated_savings_percent = saved;
+                }
+                tier_estimates.push(QualityTierEstimate {
+                    profile: p,
+                    label: label.to_string(),
+                    description: desc.to_string(),
+                    estimated_bytes: bytes,
+                    savings_percent: saved,
+                    encoder: "Smart Auto".to_string(),
+                });
+            }
+        }
 
         Self {
-            item,
+            item: enriched,
+            selected_profile: profile,
+            tier_estimates,
             estimated_output_bytes,
             estimated_savings_percent,
-            recommended_encoder: "Smart Auto (local only)".to_string(),
-            target_quality: "Quality-first preservation".to_string(),
-            strategy_reason: "Local analysis will run before final encoding once approved.".to_string(),
+            recommended_encoder,
+            target_quality,
+            strategy_reason,
             security_note,
             user_approved: false,
+        }
+    }
+
+    pub fn select_profile(&mut self, profile: QualityProfile) {
+        self.selected_profile = profile;
+        if let Some(tier) = self.tier_estimates.iter().find(|t| t.profile == profile) {
+            self.estimated_output_bytes = tier.estimated_bytes;
+            self.estimated_savings_percent = tier.savings_percent;
+            self.recommended_encoder = tier.encoder.clone();
         }
     }
 

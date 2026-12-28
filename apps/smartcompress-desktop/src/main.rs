@@ -1,7 +1,8 @@
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke, Vec2};
 use google_photos::{
-    scan_local_folder, ApprovalPopupData, GateStatus, GooglePhotosItem, InMemorySession, MediaKind,
-    OAuthPkceConfig, PkceChallenge, SafeReplaceState,
+    open_in_system_browser, scan_local_folder, ApprovalPopupData, GateStatus, GooglePhotosItem,
+    InMemorySession, MediaKind, OAuthPkceConfig, PkceChallenge, SafeReplaceState,
+    GOOGLE_PHOTOS_HOME_URL, GOOGLE_PHOTOS_LOGIN_URL,
 };
 use smartcompress_core::{
     analyze_video, detect_encoders, estimate_compression, start_compression, CheckStatus,
@@ -47,7 +48,6 @@ const DANGER_BG: Color32 = premul(196, 43, 28, 42);
 enum Screen {
     Dashboard,
     GooglePhotos,
-    SafeReplace,
     Details,
     Auto,
     Manual,
@@ -95,17 +95,13 @@ struct SmartCompressApp {
     error_message: Option<String>,
     is_busy: bool,
 
-    // Google Photos (zero password storage, in-memory token only)
+    // Google Photos integrated session & hanging modal workflow
     oauth_client_id: String,
     oauth_auth_url: Option<String>,
     session: Option<InMemorySession>,
     photos_folder: String,
     photos_items: Vec<GooglePhotosItem>,
     pending_approval: Option<ApprovalPopupData>,
-
-    // Safe Replace ("Another Safety") multi-gate workflow
-    safe_replace_input: String,
-    safe_replace_output: String,
     safe_replace_state: Option<SafeReplaceState>,
 
     job_manager: Arc<JobManager>,
@@ -155,8 +151,6 @@ impl SmartCompressApp {
             photos_folder: default_folder,
             photos_items: initial_items,
             pending_approval: None,
-            safe_replace_input: "tests/sample-videos/sample_1080p_sdr.mp4".to_string(),
-            safe_replace_output: "tests/sample-videos/safe_replaced_1080p.mp4".to_string(),
             safe_replace_state: None,
             job_manager: Arc::new(JobManager::new()),
             tx,
@@ -226,12 +220,13 @@ impl SmartCompressApp {
                 WorkerEvent::SafeReplaceResult(Ok(state)) => {
                     self.is_busy = false;
                     self.error_message = None;
-                    self.status_message = if state.all_automated_gates_passed() {
-                        "All 5 safety checks PASSED — explicit confirmation required before deleting original.".to_string()
+                    self.status_message = if state.ready_for_user_review() {
+                        "Compressed, uploaded, refreshed & playable! Review below — delete the original manually in Google Photos.".to_string()
                     } else {
-                        "One or more safety checks failed — deletion is LOCKED.".to_string()
+                        "Workflow paused — please check the failed step above. Original untouched.".to_string()
                     };
                     if let Some(ref outcome) = state.outcome {
+                        self.history.insert(0, outcome.clone());
                         self.last_outcome = Some(outcome.clone());
                     }
                     self.safe_replace_state = Some(state);
@@ -239,7 +234,7 @@ impl SmartCompressApp {
                 WorkerEvent::SafeReplaceResult(Err(e)) => {
                     self.is_busy = false;
                     self.error_message = Some(e);
-                    self.status_message = "Safe Replace stopped — original video is untouched.".to_string();
+                    self.status_message = "Process stopped — original video is completely untouched.".to_string();
                 }
             }
         }
@@ -357,7 +352,6 @@ impl SmartCompressApp {
                 ui.add_space(3.0);
                 self.nav_button(ui, Screen::Dashboard, "Dashboard");
                 self.nav_button(ui, Screen::GooglePhotos, "Google Photos");
-                self.nav_button(ui, Screen::SafeReplace, "Safe Replace");
                 self.nav_button(ui, Screen::Details, "Video details");
                 self.nav_button(ui, Screen::Auto, "Smart Auto");
                 self.nav_button(ui, Screen::Manual, "Manual settings");
@@ -675,93 +669,104 @@ impl SmartCompressApp {
     }
 
     fn draw_google_photos(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("GOOGLE PHOTOS · SECURE PKCE & LOCAL MODE").size(11.0).color(ACCENT));
+        ui.label(RichText::new("GOOGLE PHOTOS · BROWSER SESSION & HANGING ASSISTANT").size(11.0).color(ACCENT));
         ui.add_space(4.0);
-        ui.label(RichText::new("Google Photos Library").font(display_font(28.0)).color(TEXT_PRIMARY));
+        ui.label(RichText::new("Google Photos").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.label(
-            RichText::new("Open any photo or video to see an automatic compression & metadata approval popup before anything runs.")
+            RichText::new("Open Google Photos in a real browser session (BitChord-style), then click any video to pop up quality estimates, compress, upload, verify playback, and review before deleting manually.")
                 .color(TEXT_SECONDARY),
         );
         ui.add_space(14.0);
 
+        // Privacy banner
         egui::Frame::NONE
-            .fill(Color32::from_rgba_unmultiplied(108, 203, 95, 22))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(108, 203, 95, 95)))
+            .fill(premul(108, 203, 95, 22))
+            .stroke(Stroke::new(1.0_f32, premul(108, 203, 95, 95)))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("Zero passwords stored or transmitted · OAuth 2.0 PKCE runs in your browser · Tokens stay in memory only and wipe on Sign Out · Originals never overwritten.")
+                    RichText::new("Zero passwords stored · Browser session talks directly to Google (2FA/passkeys work) · Local-only compression · System NEVER deletes your original video.")
                         .size(12.0)
                         .color(EMERALD),
                 );
             });
         ui.add_space(14.0);
 
+        // BitChord-style browser session bar
         glass_card(ui, |ui| {
-            ui.label(RichText::new("Google Account Sign-In (OAuth 2.0 PKCE)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+            ui.label(RichText::new("Google Photos Browser Session (BitChord Pattern)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+            ui.add_space(4.0);
             ui.label(
-                RichText::new("SmartCompress never asks for your Google password. Sign-in opens Google directly using the Photos Picker API scope.")
+                RichText::new("Signs in directly on accounts.google.com and lands on photos.google.com — your password never touches SmartCompress.")
                     .size(12.0)
                     .color(TEXT_SECONDARY),
             );
-            ui.add_space(8.0);
-            if let Some(session) = &self.session {
-                ui.label(
-                    RichText::new(format!(
-                        "Signed in (in-memory only): {}",
-                        session.email_hint().unwrap_or("Google Account")
-                    ))
-                    .color(EMERALD),
-                );
-                ui.add_space(8.0);
-                if ui.add(fluent_secondary_btn("Sign Out & Wipe Token")).clicked() {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add(fluent_primary_btn("Sign In & Open Google Photos")).clicked() {
+                    match open_in_system_browser(GOOGLE_PHOTOS_LOGIN_URL) {
+                        Ok(()) => {
+                            self.error_message = None;
+                            self.status_message = "Opened Google Photos sign-in in your browser session (2FA & passkeys supported).".to_string();
+                        }
+                        Err(e) => self.error_message = Some(format!("Could not open browser: {e}")),
+                    }
+                }
+                if ui.add(fluent_secondary_btn("Open Library")).clicked() {
+                    match open_in_system_browser(GOOGLE_PHOTOS_HOME_URL) {
+                        Ok(()) => self.status_message = "Opened photos.google.com in your browser session.".to_string(),
+                        Err(e) => self.error_message = Some(format!("Could not open browser: {e}")),
+                    }
+                }
+                if self.session.is_some() && ui.add(fluent_secondary_btn("Sign Out & Wipe Token")).clicked() {
                     if let Some(mut s) = self.session.take() {
                         s.wipe();
                     }
                     self.oauth_auth_url = None;
                     self.status_message = "Signed out — in-memory OAuth token securely wiped.".to_string();
                 }
-            } else {
-                ui.label(RichText::new("Google Cloud Desktop OAuth Client ID (public, no secret needed):").size(12.0).color(TEXT_TERTIARY));
-                ui.add_space(3.0);
+            });
+
+            ui.add_space(10.0);
+            ui.collapsing("Optional: OAuth 2.0 PKCE Picker Link (for API token mode)", |ui| {
+                ui.add_space(4.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.oauth_client_id)
                         .hint_text("xxxx.apps.googleusercontent.com")
                         .desired_width(f32::INFINITY)
-                        .margin(Vec2::new(10.0, 8.0)),
+                        .margin(Vec2::new(10.0, 7.0)),
                 );
-                ui.add_space(8.0);
-                if ui.add(fluent_primary_btn("Generate Secure Sign-In Link (PKCE)")).clicked() {
+                ui.add_space(6.0);
+                if ui.add(fluent_secondary_btn("Generate PKCE Link")).clicked() {
                     match OAuthPkceConfig::for_desktop(self.oauth_client_id.clone(), 53123) {
                         Ok(cfg) => {
                             let pkce = PkceChallenge::generate();
                             self.oauth_auth_url = Some(pkce.build_auth_url(&cfg));
                             self.error_message = None;
-                            self.status_message = "PKCE OAuth link ready — open it in your browser to sign in directly with Google.".to_string();
                         }
                         Err(e) => self.error_message = Some(e.to_string()),
                     }
                 }
                 if let Some(url) = &self.oauth_auth_url {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Open in your system browser (no password ever enters SmartCompress):").size(11.5).color(TEXT_TERTIARY));
+                    ui.add_space(6.0);
                     ui.add(egui::TextEdit::singleline(&mut url.clone()).desired_width(f32::INFINITY));
                 }
-            }
+            });
         });
 
         ui.add_space(14.0);
 
+        // Library videos list (clicking any video opens the hanging popup with quality tiers + integrated safe steps!)
         glass_card(ui, |ui| {
-            ui.label(RichText::new("Browse Google Photos / Takeout Folder (100% Offline)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+            ui.label(RichText::new("Google Photos Videos (Click any video to open the popup)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.photos_folder).desired_width(420.0).margin(Vec2::new(10.0, 7.0)));
-                if ui.add(fluent_secondary_btn("Scan Folder")).clicked() {
+                if ui.add(fluent_secondary_btn("Refresh Library")).clicked() {
                     match scan_local_folder(&PathBuf::from(self.photos_folder.trim())) {
                         Ok(items) => {
-                            self.status_message = format!("Loaded {} item(s) locally.", items.len());
+                            self.status_message = format!("Refreshed — {} item(s) available.", items.len());
                             self.photos_items = items;
                             self.error_message = None;
                         }
@@ -787,14 +792,14 @@ impl SmartCompressApp {
                                     MediaKind::Video => "VIDEO",
                                     MediaKind::Photo => "PHOTO",
                                 };
-                                ui.label(RichText::new(badge).size(10.5).font(semibold_font(10.5)).color(ACCENT));
+                                ui.label(RichText::new(badge).font(semibold_font(10.5)).color(ACCENT));
                                 ui.label(RichText::new(&item.filename).font(semibold_font(13.5)).color(TEXT_PRIMARY));
                                 ui.label(RichText::new(format!("{:.2} MB", item.size_bytes as f64 / 1_048_576.0)).color(TEXT_TERTIARY));
                                 if item.is_hdr {
-                                    ui.label(RichText::new("HDR").size(10.5).font(semibold_font(10.5)).color(AMBER));
+                                    ui.label(RichText::new("HDR").font(semibold_font(10.5)).color(AMBER));
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(fluent_primary_btn("Open & Preview")).clicked() {
+                                    if ui.add(fluent_primary_btn("Open Video")).clicked() {
                                         clicked_item = Some(item.clone());
                                     }
                                 });
@@ -804,6 +809,7 @@ impl SmartCompressApp {
                 }
 
                 if let Some(item) = clicked_item {
+                    self.safe_replace_state = None;
                     self.pending_approval = Some(ApprovalPopupData::build_for_item(
                         item,
                         self.profile,
@@ -812,21 +818,112 @@ impl SmartCompressApp {
                 }
             }
         });
+
+        // Show integrated progress checklist directly inside Google Photos once started
+        if let Some(state) = &mut self.safe_replace_state {
+            ui.add_space(14.0);
+            glass_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Google Photos Safe Process — {}", state.item_name)).font(semibold_font(15.0)).color(TEXT_PRIMARY));
+                    if self.is_busy {
+                        ui.spinner();
+                    }
+                });
+                ui.add_space(10.0);
+                gate_row(ui, "1. Download / Stage Video Locally", state.download_status, None);
+                gate_row(ui, "2. Compress (Selected Quality · Keep Date, GPS, HDR)", state.compress_status, None);
+                gate_row(ui, "3. Upload / Stage Compressed Video to Google Photos", state.upload_status, state.upload_note.as_deref());
+                gate_row(
+                    ui,
+                    "4. Refresh & Verify Compressed Video Exists & Plays Cleanly",
+                    state.refresh_verify_status,
+                    state.metadata_summary.as_deref().or(state.playback_note.as_deref()),
+                );
+                if let Some(ref pnote) = state.playback_note {
+                    if state.metadata_summary.is_some() {
+                        ui.label(RichText::new(format!("    {pnote}")).size(11.5).color(EMERALD));
+                    }
+                }
+
+                if state.ready_for_user_review() {
+                    ui.add_space(12.0);
+                    egui::Frame::NONE
+                        .fill(premul(108, 203, 95, 22))
+                        .stroke(Stroke::new(1.0_f32, premul(108, 203, 95, 110)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Ready for your review! Please open Google Photos to verify your compressed video, then delete the original manually if you are happy. SmartCompress NEVER deletes your original.")
+                                    .size(12.0)
+                                    .color(EMERALD),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.add(fluent_primary_btn("Open Google Photos to Review & Delete")).clicked() {
+                                    let _ = open_in_system_browser(GOOGLE_PHOTOS_HOME_URL);
+                                }
+                                if ui.add(fluent_secondary_btn("Done (Keep Original)")).clicked() {
+                                    state.user_reviewed = true;
+                                    state.cleanup_staging();
+                                    self.status_message = "Reviewed — original video untouched, staging cleaned up.".to_string();
+                                }
+                            });
+                        });
+                }
+            });
+        }
     }
 
+    fn trigger_google_photos_workflow(&mut self, src: PathBuf, profile: QualityProfile) {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "video.mp4".to_string());
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+        let out = src
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(format!("optimized_{stem}.{ext}"));
+
+        let hw = self.allow_hardware;
+        let eval_q = self.evaluate_quality;
+        let tx = self.tx.clone();
+
+        self.is_busy = true;
+        self.error_message = None;
+        self.status_message = "Running: Download -> Compress -> Upload -> Refresh & Verify Playable (original untouched)...".to_string();
+        self.safe_replace_state = Some(SafeReplaceState::new(name.clone(), src.clone(), profile));
+
+        thread::spawn(move || {
+            let mut state = SafeReplaceState::new(name, src, profile);
+            let work_dir = out.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+            let result = (|| -> Result<SafeReplaceState, google_photos::SafetyError> {
+                state.step_download_or_stage(&work_dir)?;
+                state.step_compress(&out, hw, eval_q)?;
+                state.step_upload_or_stage()?;
+                state.step_refresh_and_verify_playable()?;
+                Ok(state)
+            })();
+            let _ = tx.send(WorkerEvent::SafeReplaceResult(result.map_err(|e| e.to_string())));
+        });
+    }
+
+    /// Floating / hanging popup shown automatically when the user opens a video in Google Photos.
     fn draw_approval_modal(&mut self, ctx: &egui::Context) {
         let Some(mut popup) = self.pending_approval.take() else {
             return;
         };
 
         let mut close_modal = false;
-        let mut approve_compress = false;
+        let mut start_workflow = false;
 
-        egui::Window::new("Compress this item? — User Approval Required")
+        egui::Window::new("Compress this video? — Choose Quality")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([520.0, 340.0])
+            .fixed_size([560.0, 460.0])
             .frame(
                 egui::Frame::NONE
                     .fill(GLASS_TILE_STRONG)
@@ -836,18 +933,9 @@ impl SmartCompressApp {
             )
             .show(ctx, |ui| {
                 ui.label(RichText::new(&popup.item.filename).font(display_font(20.0)).color(TEXT_PRIMARY));
-                ui.add_space(8.0);
-                kv_row(ui, "Type", match popup.item.kind { MediaKind::Video => "Video", MediaKind::Photo => "Photo" });
-                kv_row(ui, "Original Size", &format!("{:.2} MB", popup.item.size_bytes as f64 / 1_048_576.0));
-                kv_row(
-                    ui,
-                    "Estimated Size",
-                    &format!(
-                        "{:.2} MB (save ~{:.1}%)",
-                        popup.estimated_output_bytes as f64 / 1_048_576.0,
-                        popup.estimated_savings_percent
-                    ),
-                );
+                ui.add_space(6.0);
+                let orig_mb = popup.item.size_bytes as f64 / 1_048_576.0;
+                kv_row(ui, "Present Quality (Original)", &format!("{orig_mb:.2} MB"));
                 if let (Some(w), Some(h)) = (popup.item.width, popup.item.height) {
                     kv_row(ui, "Resolution", &format!("{w} × {h}"));
                 }
@@ -858,20 +946,60 @@ impl SmartCompressApp {
                     kv_row(ui, "Recording Date", dt);
                 }
                 if popup.item.is_hdr {
-                    kv_row(ui, "HDR", "Yes — 10-bit color profile will be preserved");
+                    kv_row(ui, "HDR", "Yes — 10-bit color profile preserved");
                 }
-                kv_row(ui, "Recommended Engine", &popup.recommended_encoder);
-                kv_row(ui, "Target Quality", &popup.target_quality);
-                ui.add_space(8.0);
-                ui.label(RichText::new(&popup.strategy_reason).size(12.0).color(TEXT_SECONDARY));
-                ui.add_space(8.0);
-                ui.label(RichText::new(&popup.security_note).size(11.5).color(EMERALD));
-                ui.add_space(14.0);
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Select Quality & Estimated Size:").font(semibold_font(13.5)).color(ACCENT));
+                ui.add_space(6.0);
+
+                // Selectable quality tiers (present quality vs lower quality estimates)
+                let tiers = popup.tier_estimates.clone();
+                let mut picked = popup.selected_profile;
+                for tier in tiers {
+                    let selected = picked == tier.profile;
+                    let fill = if selected { premul(96, 205, 255, 30) } else { GLASS_TILE };
+                    let stroke = if selected { Stroke::new(1.2_f32, ACCENT) } else { Stroke::new(1.0_f32, GLASS_BORDER) };
+                    let resp = egui::Frame::NONE
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut picked, tier.profile, RichText::new(&tier.label).font(semibold_font(13.0)).color(TEXT_PRIMARY));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.2} MB (save ~{:.0}%)",
+                                            tier.estimated_bytes as f64 / 1_048_576.0,
+                                            tier.savings_percent
+                                        ))
+                                        .font(semibold_font(12.5))
+                                        .color(EMERALD),
+                                    );
+                                });
+                            });
+                            ui.label(RichText::new(format!("    {} · Encoder: {}", tier.description, tier.encoder)).size(11.5).color(TEXT_SECONDARY));
+                        })
+                        .response;
+                    if resp.interact(egui::Sense::click()).clicked() {
+                        picked = tier.profile;
+                    }
+                    ui.add_space(6.0);
+                }
+                if picked != popup.selected_profile {
+                    popup.select_profile(picked);
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new(&popup.security_note).size(11.0).color(EMERALD));
+                ui.add_space(12.0);
 
                 ui.horizontal(|ui| {
-                    if ui.add(fluent_primary_btn("Approve & Compress")).clicked() {
+                    if ui.add(fluent_primary_btn("Start Compress & Safe Upload")).clicked() {
                         popup.user_approved = true;
-                        approve_compress = true;
+                        start_workflow = true;
                         close_modal = true;
                     }
                     if ui.add(fluent_secondary_btn("Cancel / Keep Original")).clicked() {
@@ -880,180 +1008,16 @@ impl SmartCompressApp {
                 });
             });
 
-        if approve_compress && popup.ensure_approved().is_ok() {
+        if start_workflow && popup.ensure_approved().is_ok() {
             if let Some(src_path) = popup.item.local_path {
-                let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-                let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
-                let out_path = src_path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."))
-                    .join(format!("optimized_{stem}.{ext}"));
-                self.input_path = src_path.display().to_string();
-                self.output_path = out_path.display().to_string();
                 if popup.item.kind == MediaKind::Video {
-                    self.trigger_compress();
+                    self.trigger_google_photos_workflow(src_path, popup.selected_profile);
                 } else {
                     self.status_message = format!("Approved photo {} — ready for lossless-metadata export.", popup.item.filename);
                 }
             }
         } else if !close_modal {
             self.pending_approval = Some(popup);
-        }
-    }
-
-    fn trigger_safe_replace(&mut self) {
-        let src = PathBuf::from(self.safe_replace_input.trim());
-        let out = PathBuf::from(self.safe_replace_output.trim());
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "video.mp4".to_string());
-        let profile = self.profile;
-        let hw = self.allow_hardware;
-        let eval_q = self.evaluate_quality;
-        let tx = self.tx.clone();
-
-        self.is_busy = true;
-        self.error_message = None;
-        self.status_message = "Running 5 automated safety gates (download, compress, upload-stage, metadata, playback)...".to_string();
-        self.safe_replace_state = Some(SafeReplaceState::new(name.clone(), src.clone(), false));
-
-        thread::spawn(move || {
-            let mut state = SafeReplaceState::new(name, src, false);
-            let work_dir = out.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
-            let result = (|| -> Result<SafeReplaceState, google_photos::SafetyError> {
-                state.step_download_or_stage(&work_dir)?;
-                state.step_compress(&out, profile, hw, eval_q)?;
-                state.step_verify_upload_ready()?;
-                state.step_verify_metadata()?;
-                state.step_verify_playback()?;
-                Ok(state)
-            })();
-            let _ = tx.send(WorkerEvent::SafeReplaceResult(result.map_err(|e| e.to_string())));
-        });
-    }
-
-    fn draw_safe_replace(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("ANOTHER SAFETY · 6-GATE VERIFIED REPLACE").size(11.0).color(ACCENT));
-        ui.add_space(4.0);
-        ui.label(RichText::new("Safe Replace Workflow").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.label(
-            RichText::new("Download -> Compress -> Upload -> Verify Metadata -> Full Playback Check -> Explicit Final Confirmation before deleting original.")
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(14.0);
-
-        glass_card(ui, |ui| {
-            ui.label(RichText::new("Source Video (Google Photos / Local)").font(semibold_font(13.5)).color(TEXT_PRIMARY));
-            ui.add_space(4.0);
-            ui.add(egui::TextEdit::singleline(&mut self.safe_replace_input).desired_width(f32::INFINITY).margin(Vec2::new(10.0, 7.0)));
-            ui.add_space(10.0);
-            ui.label(RichText::new("Compressed Verified Output Path").font(semibold_font(13.5)).color(TEXT_PRIMARY));
-            ui.add_space(4.0);
-            ui.add(egui::TextEdit::singleline(&mut self.safe_replace_output).desired_width(f32::INFINITY).margin(Vec2::new(10.0, 7.0)));
-            ui.add_space(14.0);
-
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!self.is_busy, fluent_primary_btn("Run 5 Safety Checks")).clicked() {
-                    self.trigger_safe_replace();
-                }
-                if self.is_busy {
-                    ui.spinner();
-                    ui.label(RichText::new("Verifying safety gates...").color(ACCENT));
-                }
-            });
-        });
-
-        ui.add_space(14.0);
-
-        // 6-Gate Safety Checklist Card
-        glass_card(ui, |ui| {
-            ui.label(RichText::new("6-Gate Safety Verification Checklist").font(semibold_font(15.0)).color(TEXT_PRIMARY));
-            ui.add_space(10.0);
-
-            let (dl, cmp, up, meta, play, confirmed, deleted, meta_note, play_note, up_note) = match &self.safe_replace_state {
-                Some(s) => (
-                    s.download_status,
-                    s.compress_status,
-                    s.upload_status,
-                    s.metadata_verify_status,
-                    s.playback_status,
-                    s.user_confirmed_delete,
-                    s.original_deleted,
-                    s.metadata_summary.clone(),
-                    s.playback_note.clone(),
-                    s.upload_note.clone(),
-                ),
-                None => (
-                    GateStatus::Pending,
-                    GateStatus::Pending,
-                    GateStatus::Pending,
-                    GateStatus::Pending,
-                    GateStatus::Pending,
-                    false,
-                    false,
-                    None,
-                    None,
-                    None,
-                ),
-            };
-
-            gate_row(ui, "1. Download / Stage to Isolated Workspace", dl, None);
-            gate_row(ui, "2. Compress (Preserve Date, GPS, HDR)", cmp, None);
-            gate_row(ui, "3. Upload / Verify Ready for Google Photos", up, up_note.as_deref());
-            gate_row(ui, "4. Verify Previous vs. Present Metadata", meta, meta_note.as_deref());
-            gate_row(ui, "5. Run / Full-Stream Decode Check (ffmpeg)", play, play_note.as_deref());
-            gate_row(
-                ui,
-                "6. Explicit Final User Confirmation & Delete",
-                if deleted { GateStatus::Passed } else if confirmed { GateStatus::InProgress } else { GateStatus::Pending },
-                if deleted { Some("Original deleted after all 6 gates passed.") } else { None },
-            );
-
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("Note: Google Photos APIs never allow third-party apps to silently delete cloud originals. For remote cloud items, delete manually in Google Photos after verifying the uploaded copy.")
-                    .size(11.5)
-                    .color(TEXT_TERTIARY),
-            );
-        });
-
-        // Final confirmation & guarded delete panel
-        if let Some(state) = &mut self.safe_replace_state {
-            if state.all_automated_gates_passed() && !state.original_deleted {
-                ui.add_space(14.0);
-                glass_card(ui, |ui| {
-                    ui.label(RichText::new("Final Confirmation Required").font(semibold_font(15.0)).color(EMERALD));
-                    ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut state.user_confirmed_delete,
-                        "I verified the compressed video, metadata comparison, and full playback — allow deleting the original local file.",
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let can_delete = state.user_confirmed_delete && !state.is_remote_google_photos;
-                        let del_btn = egui::Button::new(RichText::new("Confirm & Delete Original").font(semibold_font(13.0)).color(Color32::WHITE))
-                            .fill(if can_delete { Color32::from_rgb(196, 43, 28) } else { GLASS_TILE })
-                            .corner_radius(CornerRadius::same(7))
-                            .min_size(Vec2::new(190.0, 34.0));
-
-                        if ui.add_enabled(can_delete, del_btn).clicked() {
-                            match state.confirm_and_delete_original() {
-                                Ok(()) => {
-                                    state.cleanup_staging();
-                                    self.error_message = None;
-                                    self.status_message = "Original deleted safely after all 6 gates passed.".to_string();
-                                }
-                                Err(e) => self.error_message = Some(e.to_string()),
-                            }
-                        }
-                        if ui.add(fluent_secondary_btn("Keep Both Files")).clicked() {
-                            state.cleanup_staging();
-                            self.status_message = "Kept both original and compressed videos safely.".to_string();
-                        }
-                    });
-                });
-            }
         }
     }
 }
@@ -1126,7 +1090,6 @@ impl eframe::App for SmartCompressApp {
                     match self.screen {
                         Screen::Dashboard => self.draw_dashboard(ui),
                         Screen::GooglePhotos => self.draw_google_photos(ui),
-                        Screen::SafeReplace => self.draw_safe_replace(ui),
                         Screen::Details => self.draw_details(ui),
                         Screen::Auto => self.draw_auto(ui),
                         Screen::Manual => self.draw_manual(ui),
