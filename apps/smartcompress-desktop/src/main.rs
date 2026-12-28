@@ -1,4 +1,4 @@
-use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke, Vec2};
 use google_photos::{
     scan_local_folder, ApprovalPopupData, GooglePhotosItem, InMemorySession, MediaKind,
     OAuthPkceConfig, PkceChallenge,
@@ -14,16 +14,34 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
-const BG: Color32 = Color32::from_rgb(8, 11, 17);
-const SIDEBAR_BG: Color32 = Color32::from_rgb(11, 16, 26);
-const CARD_BG: Color32 = Color32::from_rgb(18, 25, 38);
-const BORDER: Color32 = Color32::from_rgb(38, 49, 68);
-const TEXT: Color32 = Color32::from_rgb(241, 245, 249);
-const MUTED: Color32 = Color32::from_rgb(130, 148, 173);
-const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
-const EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
-const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
-const ROSE: Color32 = Color32::from_rgb(244, 63, 94);
+// Palette inspired directly by gelenmedya/rustyfiles (Windows 11 Fluent + Liquid Glass + SwiftUI softness)
+const fn premul(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let r = ((r as u16 * a as u16) / 255) as u8;
+    let g = ((g as u16 * a as u16) / 255) as u8;
+    let b = ((b as u16 * a as u16) / 255) as u8;
+    Color32::from_rgba_premultiplied(r, g, b, a)
+}
+
+const WINDOW_BG: Color32 = Color32::from_rgb(28, 28, 30);          // #1C1C1E Mica base
+const CONTENT_BG: Color32 = premul(20, 20, 22, 232);               // #141416 calm translucent veil
+const SIDEBAR_BG: Color32 = premul(26, 26, 29, 224);               // frosted left rail
+const GLASS_TILE: Color32 = premul(255, 255, 255, 13);             // ~5.1% Fluent CardFill
+const GLASS_TILE_STRONG: Color32 = premul(26, 28, 32, 246);        // elevated modal glass
+const GLASS_HOVER: Color32 = premul(255, 255, 255, 22);            // ~8.6% hover fill
+const GLASS_BORDER: Color32 = premul(255, 255, 255, 24);           // ~9.4% hairline
+const GLASS_SPECULAR: Color32 = premul(255, 255, 255, 42);         // subtle top glass sheen
+const DIVIDER: Color32 = premul(255, 255, 255, 18);
+
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 242);    // ~94% white
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(184, 188, 196);  // ~70% white
+const TEXT_TERTIARY: Color32 = Color32::from_rgb(128, 132, 140);   // ~46% white
+
+const ACCENT: Color32 = Color32::from_rgb(96, 205, 255);           // #60CDFF rustyfiles Fluent Sky Cyan
+const ACCENT_INK: Color32 = Color32::from_rgb(12, 14, 18);         // dark text on light accent (Fluent rule)
+const EMERALD: Color32 = Color32::from_rgb(108, 203, 95);          // Fluent green
+const AMBER: Color32 = Color32::from_rgb(252, 225, 0);             // Fluent amber/gold
+const DANGER: Color32 = Color32::from_rgb(255, 153, 164);          // Fluent soft danger ink
+const DANGER_BG: Color32 = premul(196, 43, 28, 42);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -39,6 +57,12 @@ enum Screen {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    DarkGlass,
+    OledBlack,
+}
+
 enum WorkerEvent {
     Capabilities(Result<SystemCapabilities, String>),
     Analysis(Result<MediaAnalysis, String>),
@@ -48,6 +72,7 @@ enum WorkerEvent {
 
 struct SmartCompressApp {
     screen: Screen,
+    theme_mode: ThemeMode,
     input_path: String,
     output_path: String,
     mode: CompressionMode,
@@ -83,7 +108,9 @@ struct SmartCompressApp {
 
 impl SmartCompressApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_obsidian_theme(&cc.egui_ctx);
+        install_rustyfiles_fonts(&cc.egui_ctx);
+        apply_fluent_glass_theme(&cc.egui_ctx, ThemeMode::DarkGlass);
+
         let (tx, rx) = channel();
         let tx_init = tx.clone();
         thread::spawn(move || {
@@ -96,6 +123,7 @@ impl SmartCompressApp {
 
         Self {
             screen: Screen::Dashboard,
+            theme_mode: ThemeMode::DarkGlass,
             input_path: "tests/sample-videos/sample_1080p_sdr.mp4".to_string(),
             output_path: "tests/sample-videos/gui_optimized.mp4".to_string(),
             mode: CompressionMode::Auto,
@@ -206,21 +234,7 @@ impl SmartCompressApp {
         let mode = self.mode;
         let profile = self.profile;
         let hw = self.allow_hardware;
-        let manual = if mode == CompressionMode::Manual {
-            Some(ManualOptions {
-                codec: self.manual_codec,
-                crf: Some(self.manual_crf),
-                target_bitrate_kbps: None,
-                preset: Some("medium".to_string()),
-                max_width: None,
-                max_height: None,
-                max_fps: None,
-                audio_bitrate_kbps: None,
-                allow_hardware_acceleration: hw,
-            })
-        } else {
-            None
-        };
+        let manual = self.current_manual_options();
         let tx = self.tx.clone();
         self.is_busy = true;
         self.error_message = None;
@@ -233,22 +247,6 @@ impl SmartCompressApp {
     }
 
     fn trigger_compress(&mut self) {
-        let manual = if self.mode == CompressionMode::Manual {
-            Some(ManualOptions {
-                codec: self.manual_codec,
-                crf: Some(self.manual_crf),
-                target_bitrate_kbps: None,
-                preset: Some("medium".to_string()),
-                max_width: None,
-                max_height: None,
-                max_fps: None,
-                audio_bitrate_kbps: None,
-                allow_hardware_acceleration: self.allow_hardware,
-            })
-        } else {
-            None
-        };
-
         let req = CompressionRequest {
             input_path: PathBuf::from(self.input_path.trim()),
             output_path: PathBuf::from(self.output_path.trim()),
@@ -260,7 +258,7 @@ impl SmartCompressApp {
             allow_hardware_acceleration: self.allow_hardware,
             evaluate_quality: self.evaluate_quality,
             quality_sample_seconds: Some(5.0),
-            manual,
+            manual: self.current_manual_options(),
         };
 
         let mgr = Arc::clone(&self.job_manager);
@@ -275,101 +273,161 @@ impl SmartCompressApp {
         });
     }
 
+    fn current_manual_options(&self) -> Option<ManualOptions> {
+        if self.mode == CompressionMode::Manual {
+            Some(ManualOptions {
+                codec: self.manual_codec,
+                crf: Some(self.manual_crf),
+                target_bitrate_kbps: None,
+                preset: Some("medium".to_string()),
+                max_width: None,
+                max_height: None,
+                max_fps: None,
+                audio_bitrate_kbps: None,
+                allow_hardware_acceleration: self.allow_hardware,
+            })
+        } else {
+            None
+        }
+    }
+
     fn draw_sidebar(&mut self, ctx: &egui::Context) {
+        let bg = if self.theme_mode == ThemeMode::OledBlack {
+            Color32::BLACK
+        } else {
+            SIDEBAR_BG
+        };
         egui::SidePanel::left("sidebar")
-            .exact_width(240.0)
-            .frame(egui::Frame::NONE.fill(SIDEBAR_BG).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(16))
+            .exact_width(248.0)
+            .frame(egui::Frame::NONE.fill(bg).stroke(Stroke::new(1.0_f32, DIVIDER)).inner_margin(16))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(10), ACCENT);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, CornerRadius::same(11), ACCENT);
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "SC",
-                        FontId::proportional(14.0),
-                        Color32::WHITE,
+                        semibold_font(14.0),
+                        ACCENT_INK,
                     );
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("SmartCompress").size(15.5).strong().color(TEXT));
-                        ui.horizontal(|ui| { let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover()); ui.painter().circle_filled(dot.center(), 3.2_f32, EMERALD); ui.label(RichText::new("Offline · Pure Rust").size(11.0).color(EMERALD)); });
+                        ui.label(RichText::new("SmartCompress").font(display_font(16.0)).color(TEXT_PRIMARY));
+                        ui.horizontal(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.2_f32, EMERALD);
+                            ui.label(RichText::new("Fluent Glass · Pure Rust").size(11.0).color(TEXT_SECONDARY));
+                        });
                     });
                 });
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(14.0);
+                ui.add(egui::Separator::default().spacing(4.0));
+                ui.add_space(10.0);
 
-                ui.label(RichText::new("WORKSPACE").size(10.0).strong().color(MUTED));
+                ui.label(RichText::new("WORKSPACE").size(10.0).color(TEXT_TERTIARY));
+                ui.add_space(3.0);
                 self.nav_button(ui, Screen::Dashboard, "Dashboard");
                 self.nav_button(ui, Screen::GooglePhotos, "Google Photos");
                 self.nav_button(ui, Screen::Details, "Video details");
                 self.nav_button(ui, Screen::Auto, "Smart Auto");
                 self.nav_button(ui, Screen::Manual, "Manual settings");
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("RESULTS").size(10.0).strong().color(MUTED));
+                ui.add_space(12.0);
+                ui.label(RichText::new("RESULTS").size(10.0).color(TEXT_TERTIARY));
+                ui.add_space(3.0);
                 self.nav_button(ui, Screen::Processing, "Processing");
                 self.nav_button(ui, Screen::Comparison, "Comparison");
                 self.nav_button(ui, Screen::Metadata, "Metadata report");
                 self.nav_button(ui, Screen::History, "History");
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("SYSTEM").size(10.0).strong().color(MUTED));
+                ui.add_space(12.0);
+                ui.label(RichText::new("SYSTEM").size(10.0).color(TEXT_TERTIARY));
+                ui.add_space(3.0);
                 self.nav_button(ui, Screen::Settings, "Settings");
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    card_frame().show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("SmartCompress Core v0.1").size(11.5).strong().color(TEXT));
-                            ui.label(RichText::new("100% Native Rust · egui").size(11.0).color(MUTED));
-                            ui.label(RichText::new("Originals never overwritten").size(11.0).color(EMERALD));
+                    egui::Frame::NONE
+                        .fill(GLASS_TILE)
+                        .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(14)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("SmartCompress Core v0.1").font(semibold_font(12.0)).color(TEXT_PRIMARY));
+                                ui.label(RichText::new("InalSans · Bricolage · egui").size(11.0).color(TEXT_TERTIARY));
+                                ui.label(RichText::new("Originals never overwritten").size(11.0).color(EMERALD));
+                            });
                         });
-                    });
                 });
             });
     }
 
     fn nav_button(&mut self, ui: &mut egui::Ui, target: Screen, label: &str) {
         let active = self.screen == target;
-        let fill = if active { Color32::from_rgb(27, 45, 78) } else { Color32::TRANSPARENT };
-        let text_color = if active { TEXT } else { MUTED };
-        let stroke = if active { Stroke::new(1.0_f32, ACCENT) } else { Stroke::NONE };
+        let desired = Vec2::new(ui.available_width(), 34.0);
+        let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
 
-        let btn = egui::Button::new(RichText::new(label).size(13.5).color(text_color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(ui.available_width(), 34.0));
+        let bg = if active {
+            GLASS_HOVER
+        } else if resp.hovered() {
+            GLASS_TILE
+        } else {
+            Color32::TRANSPARENT
+        };
 
-        if ui.add(btn).clicked() {
+        if bg != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+            if active {
+                // Fluent / rustyfiles signature vertical accent selection pill
+                let pill = egui::Rect::from_center_size(
+                    egui::pos2(rect.left() + 3.5, rect.center().y),
+                    Vec2::new(3.2, 16.0),
+                );
+                ui.painter().rect_filled(pill, CornerRadius::same(2), ACCENT);
+            }
+        }
+
+        let ink = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+        ui.painter().text(
+            egui::pos2(rect.left() + 16.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            if active { semibold_font(13.5) } else { FontId::proportional(13.5) },
+            ink,
+        );
+
+        if resp.clicked() {
             self.screen = target;
         }
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("SMART QUALITY ENGINE · PURE RUST").size(11.0).strong().color(ACCENT));
+        ui.label(RichText::new("SMART QUALITY ENGINE · FLUENT GLASS").size(11.0).color(ACCENT));
         ui.add_space(4.0);
-        ui.label(RichText::new("Make your videos smaller.").size(30.0).strong().color(TEXT));
-        ui.label(RichText::new("Keep the moments, recording dates, GPS, and HDR. Save the storage.").size(14.5).color(MUTED));
+        ui.label(RichText::new("Make your videos smaller.").font(display_font(32.0)).color(TEXT_PRIMARY));
+        ui.label(RichText::new("Keep the moments, recording dates, GPS, and HDR. Save the storage.").size(14.5).color(TEXT_SECONDARY));
         ui.add_space(20.0);
 
-        card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Input Video Path").strong().color(TEXT));
-            ui.add(egui::TextEdit::singleline(&mut self.input_path).desired_width(f32::INFINITY));
-            ui.add_space(10.0);
-            ui.label(RichText::new("Output Video Path (never overwrites source)").strong().color(TEXT));
-            ui.add(egui::TextEdit::singleline(&mut self.output_path).desired_width(f32::INFINITY));
-            ui.add_space(14.0);
+        glass_card(ui, |ui| {
+            ui.label(RichText::new("Input Video Path").font(semibold_font(13.5)).color(TEXT_PRIMARY));
+            ui.add_space(4.0);
+            ui.add(egui::TextEdit::singleline(&mut self.input_path).desired_width(f32::INFINITY).margin(Vec2::new(10.0, 8.0)));
+            ui.add_space(12.0);
+            ui.label(RichText::new("Output Video Path (never overwrites source)").font(semibold_font(13.5)).color(TEXT_PRIMARY));
+            ui.add_space(4.0);
+            ui.add(egui::TextEdit::singleline(&mut self.output_path).desired_width(f32::INFINITY).margin(Vec2::new(10.0, 8.0)));
+            ui.add_space(16.0);
 
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.is_busy, primary_btn("Analyze Video")).clicked() {
+                if ui.add_enabled(!self.is_busy, fluent_primary_btn("Analyze Video")).clicked() {
                     self.trigger_analyze();
                 }
-                if ui.add_enabled(!self.is_busy, secondary_btn("Estimate Savings")).clicked() {
+                if ui.add_enabled(!self.is_busy, fluent_secondary_btn("Estimate Savings")).clicked() {
                     self.trigger_estimate();
                 }
-                if ui.add_enabled(!self.is_busy, primary_btn("Start Compression")).clicked() {
+                if ui.add_enabled(!self.is_busy, fluent_primary_btn("Start Compression")).clicked() {
                     self.trigger_compress();
                 }
             });
@@ -377,26 +435,27 @@ impl SmartCompressApp {
 
         ui.add_space(16.0);
         if let Some(est) = &self.estimate {
-            card_frame().show(ui, |ui| {
-                ui.label(RichText::new("Estimated Strategy").size(15.0).strong().color(TEXT));
-                ui.label(RichText::new(&est.strategy.reason).color(MUTED));
-                ui.add_space(6.0);
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("Estimated Strategy").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+                ui.add_space(4.0);
+                ui.label(RichText::new(&est.strategy.reason).color(TEXT_SECONDARY));
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Encoder: {}", est.strategy.encoder_name)).color(ACCENT));
-                    ui.separator();
+                    ui.label(RichText::new("·").color(TEXT_TERTIARY));
                     ui.label(RichText::new(format!("Est. Savings: {:.1}%", est.estimated_savings_percent)).color(EMERALD));
-                    ui.separator();
-                    ui.label(RichText::new(format!("Target VMAF: {:.0}+", est.target_vmaf)).color(TEXT));
+                    ui.label(RichText::new("·").color(TEXT_TERTIARY));
+                    ui.label(RichText::new(format!("Target VMAF: {:.0}+", est.target_vmaf)).color(TEXT_PRIMARY));
                 });
             });
         }
     }
 
     fn draw_details(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Video Details").size(26.0).strong().color(TEXT));
+        ui.label(RichText::new("Video Details").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.add_space(12.0);
         if let Some(a) = &self.analysis {
-            card_frame().show(ui, |ui| {
+            glass_card(ui, |ui| {
                 kv_row(ui, "File", &a.file_name);
                 kv_row(ui, "Format", &a.format_name);
                 kv_row(ui, "Size", &format!("{:.2} MB", a.file_size_bytes as f64 / 1_048_576.0));
@@ -409,19 +468,19 @@ impl SmartCompressApp {
                 kv_row(ui, "Audio Streams", &a.audio_streams.len().to_string());
             });
         } else {
-            card_frame().show(ui, |ui| {
-                ui.label(RichText::new("No video analyzed yet. Go to Dashboard and click Analyze Video.").color(MUTED));
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("No video analyzed yet. Go to Dashboard and click Analyze Video.").color(TEXT_SECONDARY));
             });
         }
     }
 
     fn draw_auto(&mut self, ui: &mut egui::Ui) {
         self.mode = CompressionMode::Auto;
-        ui.label(RichText::new("Smart Auto Mode").size(26.0).strong().color(TEXT));
-        ui.label(RichText::new("Quality-first profile selection with automatic metadata preservation.").color(MUTED));
+        ui.label(RichText::new("Smart Auto Mode").font(display_font(28.0)).color(TEXT_PRIMARY));
+        ui.label(RichText::new("Quality-first profile selection with automatic metadata preservation.").color(TEXT_SECONDARY));
         ui.add_space(14.0);
 
-        card_frame().show(ui, |ui| {
+        glass_card(ui, |ui| {
             ui.radio_value(&mut self.profile, QualityProfile::MaxQuality, "Maximum Quality (VMAF 97+ target, conservative)");
             ui.radio_value(&mut self.profile, QualityProfile::Balanced, "Balanced (VMAF 95+ target, recommended)");
             ui.radio_value(&mut self.profile, QualityProfile::MaxSavings, "Maximum Savings (prefers AV1 where supported)");
@@ -434,12 +493,12 @@ impl SmartCompressApp {
 
     fn draw_manual(&mut self, ui: &mut egui::Ui) {
         self.mode = CompressionMode::Manual;
-        ui.label(RichText::new("Manual Encoding Controls").size(26.0).strong().color(TEXT));
+        ui.label(RichText::new("Manual Encoding Controls").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.add_space(14.0);
 
-        card_frame().show(ui, |ui| {
+        glass_card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Codec:").strong());
+                ui.label(RichText::new("Codec:").font(semibold_font(13.5)));
                 ui.radio_value(&mut self.manual_codec, CodecFamily::H264, "H.264");
                 ui.radio_value(&mut self.manual_codec, CodecFamily::Hevc, "HEVC (hvc1)");
                 ui.radio_value(&mut self.manual_codec, CodecFamily::Av1, "AV1");
@@ -448,7 +507,7 @@ impl SmartCompressApp {
             ui.add(egui::Slider::new(&mut self.manual_crf, 14..=36).text("CRF Quality (lower = better quality)"));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Preservation:").strong());
+                ui.label(RichText::new("Preservation:").font(semibold_font(13.5)));
                 ui.radio_value(&mut self.preservation_level, PreservationLevel::Full, "Full");
                 ui.radio_value(&mut self.preservation_level, PreservationLevel::Compatible, "Compatible");
                 ui.radio_value(&mut self.preservation_level, PreservationLevel::BestEffort, "Best effort");
@@ -459,13 +518,13 @@ impl SmartCompressApp {
     }
 
     fn draw_processing(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Processing Pipeline").size(26.0).strong().color(TEXT));
+        ui.label(RichText::new("Processing Pipeline").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.add_space(12.0);
-        card_frame().show(ui, |ui| {
+        glass_card(ui, |ui| {
             if self.is_busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(&self.status_message).color(TEXT));
+                    ui.label(RichText::new(&self.status_message).color(TEXT_PRIMARY));
                 });
             } else {
                 ui.label(RichText::new(&self.status_message).color(EMERALD));
@@ -474,11 +533,11 @@ impl SmartCompressApp {
     }
 
     fn draw_comparison(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Before / After Comparison").size(26.0).strong().color(TEXT));
+        ui.label(RichText::new("Before / After Comparison").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.add_space(12.0);
         if let Some(out) = &self.last_outcome {
             let r = &out.report;
-            card_frame().show(ui, |ui| {
+            glass_card(ui, |ui| {
                 kv_row(ui, "Original Size", &format!("{:.2} MB", r.source_size_bytes as f64 / 1_048_576.0));
                 kv_row(ui, "Compressed Size", &format!("{:.2} MB", r.output_size_bytes as f64 / 1_048_576.0));
                 kv_row(ui, "Saved", &format!("{:.1}%", r.savings_percent));
@@ -492,58 +551,58 @@ impl SmartCompressApp {
                 kv_row(ui, "Verification Report", &out.verification_report_path);
             });
         } else {
-            card_frame().show(ui, |ui| {
-                ui.label(RichText::new("Run a compression job from Dashboard to inspect before/after results.").color(MUTED));
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("Run a compression job from Dashboard to inspect before/after results.").color(TEXT_SECONDARY));
             });
         }
     }
 
     fn draw_metadata(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Metadata Verification Report").size(26.0).strong().color(TEXT));
+        ui.label(RichText::new("Metadata Verification Report").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.add_space(12.0);
         if let Some(out) = &self.last_outcome {
-            card_frame().show(ui, |ui| {
+            glass_card(ui, |ui| {
                 egui::Grid::new("metadata_checks")
                     .striped(true)
                     .spacing([18.0, 10.0])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("FIELD").strong().color(MUTED));
-                        ui.label(RichText::new("ORIGINAL").strong().color(MUTED));
-                        ui.label(RichText::new("OUTPUT").strong().color(MUTED));
-                        ui.label(RichText::new("STATUS").strong().color(MUTED));
+                        ui.label(RichText::new("FIELD").font(semibold_font(12.0)).color(TEXT_TERTIARY));
+                        ui.label(RichText::new("ORIGINAL").font(semibold_font(12.0)).color(TEXT_TERTIARY));
+                        ui.label(RichText::new("OUTPUT").font(semibold_font(12.0)).color(TEXT_TERTIARY));
+                        ui.label(RichText::new("STATUS").font(semibold_font(12.0)).color(TEXT_TERTIARY));
                         ui.end_row();
 
                         for c in &out.report.checks {
                             let color = match c.status {
                                 CheckStatus::Preserved => EMERALD,
                                 CheckStatus::Warning | CheckStatus::Modified => AMBER,
-                                CheckStatus::Missing | CheckStatus::Failed => ROSE,
+                                CheckStatus::Missing | CheckStatus::Failed => DANGER,
                             };
-                            ui.label(RichText::new(&c.field).strong().color(TEXT));
+                            ui.label(RichText::new(&c.field).font(semibold_font(13.0)).color(TEXT_PRIMARY));
                             ui.label(c.expected.as_deref().unwrap_or("—"));
                             ui.label(c.actual.as_deref().unwrap_or("—"));
-                            ui.label(RichText::new(format!("{:?}", c.status)).color(color).strong());
+                            ui.label(RichText::new(format!("{:?}", c.status)).color(color).font(semibold_font(12.5)));
                             ui.end_row();
                         }
                     });
             });
         } else {
-            card_frame().show(ui, |ui| {
-                ui.label(RichText::new("No verification report yet. Compress a video to populate.").color(MUTED));
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("No verification report yet. Compress a video to populate.").color(TEXT_SECONDARY));
             });
         }
     }
 
     fn draw_history(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Compression History").size(26.0).strong().color(TEXT));
+        ui.label(RichText::new("Compression History").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.add_space(12.0);
         if self.history.is_empty() {
-            card_frame().show(ui, |ui| {
-                ui.label(RichText::new("No jobs completed in this session yet.").color(MUTED));
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("No jobs completed in this session yet.").color(TEXT_SECONDARY));
             });
         } else {
             for item in &self.history {
-                card_frame().show(ui, |ui| {
+                glass_card(ui, |ui| {
                     kv_row(ui, "Job", &item.job_id);
                     kv_row(ui, "Output", &item.output_video_path);
                     kv_row(ui, "Saved", &format!("{:.1}%", item.report.savings_percent));
@@ -553,35 +612,52 @@ impl SmartCompressApp {
         }
     }
 
-    fn draw_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Settings & System Capabilities").size(26.0).strong().color(TEXT));
+    fn draw_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Settings & Appearance").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.add_space(12.0);
-        card_frame().show(ui, |ui| {
+        glass_card(ui, |ui| {
+            ui.label(RichText::new("Theme (rustyfiles palette)").font(semibold_font(14.0)).color(TEXT_PRIMARY));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.radio_value(&mut self.theme_mode, ThemeMode::DarkGlass, "Dark Glass (Fluent Mica)").changed() {
+                    apply_fluent_glass_theme(ctx, self.theme_mode);
+                }
+                if ui.radio_value(&mut self.theme_mode, ThemeMode::OledBlack, "OLED Pure Black").changed() {
+                    apply_fluent_glass_theme(ctx, self.theme_mode);
+                }
+            });
+            ui.add_space(10.0);
             ui.checkbox(&mut self.allow_hardware, "Enable runtime hardware encoder probing");
             ui.checkbox(&mut self.include_gps, "Preserve GPS coordinates by default");
             ui.checkbox(&mut self.evaluate_quality, "Run perceptual quality check after encoding");
             ui.add_space(10.0);
             if let Some(caps) = &self.capabilities {
                 ui.separator();
-                ui.label(RichText::new(format!("Platform: {} ({})", caps.platform, caps.arch)).color(MUTED));
-                ui.label(RichText::new(format!("Detected usable encoders: {}", caps.encoders.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "))).color(TEXT));
+                ui.label(RichText::new(format!("Platform: {} ({})", caps.platform, caps.arch)).color(TEXT_TERTIARY));
+                ui.label(
+                    RichText::new(format!(
+                        "Usable encoders: {}",
+                        caps.encoders.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")
+                    ))
+                    .color(TEXT_PRIMARY),
+                );
             }
         });
     }
+
     fn draw_google_photos(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("GOOGLE PHOTOS · SECURE PKCE & LOCAL MODE").size(11.0).strong().color(ACCENT));
+        ui.label(RichText::new("GOOGLE PHOTOS · SECURE PKCE & LOCAL MODE").size(11.0).color(ACCENT));
         ui.add_space(4.0);
-        ui.label(RichText::new("Google Photos Library").size(26.0).strong().color(TEXT));
+        ui.label(RichText::new("Google Photos Library").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.label(
             RichText::new("Open any photo or video to see an automatic compression & metadata approval popup before anything runs.")
-                .color(MUTED),
+                .color(TEXT_SECONDARY),
         );
         ui.add_space(14.0);
 
-        // Privacy guarantee banner
         egui::Frame::NONE
-            .fill(Color32::from_rgb(12, 34, 28))
-            .stroke(Stroke::new(1.0_f32, EMERALD))
+            .fill(Color32::from_rgba_unmultiplied(108, 203, 95, 22))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(108, 203, 95, 95)))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(12)
             .show(ui, |ui| {
@@ -593,27 +669,24 @@ impl SmartCompressApp {
             });
         ui.add_space(14.0);
 
-        // OAuth 2.0 PKCE Sign-In card (NO password field anywhere)
-        card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Google Account Sign-In (OAuth 2.0 PKCE)").size(15.0).strong().color(TEXT));
+        glass_card(ui, |ui| {
+            ui.label(RichText::new("Google Account Sign-In (OAuth 2.0 PKCE)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
             ui.label(
                 RichText::new("SmartCompress never asks for your Google password. Sign-in opens Google directly using the Photos Picker API scope.")
                     .size(12.0)
-                    .color(MUTED),
+                    .color(TEXT_SECONDARY),
             );
             ui.add_space(8.0);
             if let Some(session) = &self.session {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Signed in (in-memory only): {}",
-                            session.email_hint().unwrap_or("Google Account")
-                        ))
-                        .color(EMERALD),
-                    );
-                });
+                ui.label(
+                    RichText::new(format!(
+                        "Signed in (in-memory only): {}",
+                        session.email_hint().unwrap_or("Google Account")
+                    ))
+                    .color(EMERALD),
+                );
                 ui.add_space(8.0);
-                if ui.add(secondary_btn("Sign Out & Wipe Token")).clicked() {
+                if ui.add(fluent_secondary_btn("Sign Out & Wipe Token")).clicked() {
                     if let Some(mut s) = self.session.take() {
                         s.wipe();
                     }
@@ -621,30 +694,29 @@ impl SmartCompressApp {
                     self.status_message = "Signed out — in-memory OAuth token securely wiped.".to_string();
                 }
             } else {
-                ui.label(RichText::new("Google Cloud Desktop OAuth Client ID (public, no secret needed):").size(12.0).color(MUTED));
+                ui.label(RichText::new("Google Cloud Desktop OAuth Client ID (public, no secret needed):").size(12.0).color(TEXT_TERTIARY));
+                ui.add_space(3.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.oauth_client_id)
                         .hint_text("xxxx.apps.googleusercontent.com")
-                        .desired_width(f32::INFINITY),
+                        .desired_width(f32::INFINITY)
+                        .margin(Vec2::new(10.0, 8.0)),
                 );
                 ui.add_space(8.0);
-                if ui.add(primary_btn("Generate Secure Sign-In Link (PKCE)")).clicked() {
+                if ui.add(fluent_primary_btn("Generate Secure Sign-In Link (PKCE)")).clicked() {
                     match OAuthPkceConfig::for_desktop(self.oauth_client_id.clone(), 53123) {
                         Ok(cfg) => {
                             let pkce = PkceChallenge::generate();
-                            let url = pkce.build_auth_url(&cfg);
-                            self.oauth_auth_url = Some(url);
+                            self.oauth_auth_url = Some(pkce.build_auth_url(&cfg));
                             self.error_message = None;
                             self.status_message = "PKCE OAuth link ready — open it in your browser to sign in directly with Google.".to_string();
                         }
-                        Err(e) => {
-                            self.error_message = Some(e.to_string());
-                        }
+                        Err(e) => self.error_message = Some(e.to_string()),
                     }
                 }
                 if let Some(url) = &self.oauth_auth_url {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("Open in your system browser (no password ever enters SmartCompress):").size(11.5).color(MUTED));
+                    ui.label(RichText::new("Open in your system browser (no password ever enters SmartCompress):").size(11.5).color(TEXT_TERTIARY));
                     ui.add(egui::TextEdit::singleline(&mut url.clone()).desired_width(f32::INFINITY));
                 }
             }
@@ -652,13 +724,12 @@ impl SmartCompressApp {
 
         ui.add_space(14.0);
 
-        // Local Google Photos / Takeout folder browser
-        card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Browse Google Photos / Takeout Folder (100% Offline)").size(15.0).strong().color(TEXT));
+        glass_card(ui, |ui| {
+            ui.label(RichText::new("Browse Google Photos / Takeout Folder (100% Offline)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.photos_folder).desired_width(420.0));
-                if ui.add(secondary_btn("Scan Folder")).clicked() {
+                ui.add(egui::TextEdit::singleline(&mut self.photos_folder).desired_width(420.0).margin(Vec2::new(10.0, 7.0)));
+                if ui.add(fluent_secondary_btn("Scan Folder")).clicked() {
                     match scan_local_folder(&PathBuf::from(self.photos_folder.trim())) {
                         Ok(items) => {
                             self.status_message = format!("Loaded {} item(s) locally.", items.len());
@@ -672,13 +743,13 @@ impl SmartCompressApp {
             ui.add_space(12.0);
 
             if self.photos_items.is_empty() {
-                ui.label(RichText::new("No photos or videos found in this folder.").color(MUTED));
+                ui.label(RichText::new("No photos or videos found in this folder.").color(TEXT_SECONDARY));
             } else {
                 let mut clicked_item: Option<GooglePhotosItem> = None;
                 for item in &self.photos_items {
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(24, 33, 50))
-                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .fill(GLASS_TILE)
+                        .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(12)
                         .show(ui, |ui| {
@@ -687,14 +758,14 @@ impl SmartCompressApp {
                                     MediaKind::Video => "VIDEO",
                                     MediaKind::Photo => "PHOTO",
                                 };
-                                ui.label(RichText::new(badge).size(10.5).strong().color(ACCENT));
-                                ui.label(RichText::new(&item.filename).strong().color(TEXT));
-                                ui.label(RichText::new(format!("{:.2} MB", item.size_bytes as f64 / 1_048_576.0)).color(MUTED));
+                                ui.label(RichText::new(badge).size(10.5).font(semibold_font(10.5)).color(ACCENT));
+                                ui.label(RichText::new(&item.filename).font(semibold_font(13.5)).color(TEXT_PRIMARY));
+                                ui.label(RichText::new(format!("{:.2} MB", item.size_bytes as f64 / 1_048_576.0)).color(TEXT_TERTIARY));
                                 if item.is_hdr {
-                                    ui.label(RichText::new("HDR").size(10.5).strong().color(AMBER));
+                                    ui.label(RichText::new("HDR").size(10.5).font(semibold_font(10.5)).color(AMBER));
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(primary_btn("Open & Preview")).clicked() {
+                                    if ui.add(fluent_primary_btn("Open & Preview")).clicked() {
                                         clicked_item = Some(item.clone());
                                     }
                                 });
@@ -704,7 +775,6 @@ impl SmartCompressApp {
                 }
 
                 if let Some(item) = clicked_item {
-                    // Automatically trigger the mandatory approval popup with full data!
                     self.pending_approval = Some(ApprovalPopupData::build_for_item(
                         item,
                         self.profile,
@@ -730,14 +800,14 @@ impl SmartCompressApp {
             .fixed_size([520.0, 340.0])
             .frame(
                 egui::Frame::NONE
-                    .fill(CARD_BG)
-                    .stroke(Stroke::new(1.5_f32, ACCENT))
+                    .fill(GLASS_TILE_STRONG)
+                    .stroke(Stroke::new(1.2_f32, ACCENT))
                     .corner_radius(CornerRadius::same(14))
-                    .inner_margin(20),
+                    .inner_margin(22),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new(&popup.item.filename).size(18.0).strong().color(TEXT));
-                ui.add_space(6.0);
+                ui.label(RichText::new(&popup.item.filename).font(display_font(20.0)).color(TEXT_PRIMARY));
+                ui.add_space(8.0);
                 kv_row(ui, "Type", match popup.item.kind { MediaKind::Video => "Video", MediaKind::Photo => "Photo" });
                 kv_row(ui, "Original Size", &format!("{:.2} MB", popup.item.size_bytes as f64 / 1_048_576.0));
                 kv_row(
@@ -764,18 +834,18 @@ impl SmartCompressApp {
                 kv_row(ui, "Recommended Engine", &popup.recommended_encoder);
                 kv_row(ui, "Target Quality", &popup.target_quality);
                 ui.add_space(8.0);
-                ui.label(RichText::new(&popup.strategy_reason).size(12.0).color(MUTED));
+                ui.label(RichText::new(&popup.strategy_reason).size(12.0).color(TEXT_SECONDARY));
                 ui.add_space(8.0);
-                ui.label(RichText::new(format!("{}", popup.security_note)).size(11.5).color(EMERALD));
+                ui.label(RichText::new(&popup.security_note).size(11.5).color(EMERALD));
                 ui.add_space(14.0);
 
                 ui.horizontal(|ui| {
-                    if ui.add(primary_btn("Approve & Compress")).clicked() {
+                    if ui.add(fluent_primary_btn("Approve & Compress")).clicked() {
                         popup.user_approved = true;
                         approve_compress = true;
                         close_modal = true;
                     }
-                    if ui.add(secondary_btn("Cancel / Keep Original")).clicked() {
+                    if ui.add(fluent_secondary_btn("Cancel / Keep Original")).clicked() {
                         close_modal = true;
                     }
                 });
@@ -810,20 +880,43 @@ impl eframe::App for SmartCompressApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
+        // Paint subtle Mica ambient sky-cyan glow behind the translucent panels
+        let screen_rect = ctx.screen_rect();
+        if self.theme_mode == ThemeMode::DarkGlass {
+            let bg_painter = ctx.layer_painter(egui::LayerId::background());
+            bg_painter.rect_filled(screen_rect, CornerRadius::ZERO, WINDOW_BG);
+            bg_painter.circle_filled(
+                egui::pos2(screen_rect.right() - 120.0, 40.0),
+                320.0,
+                Color32::from_rgba_unmultiplied(96, 205, 255, 22),
+            );
+            bg_painter.circle_filled(
+                egui::pos2(120.0, screen_rect.bottom() - 40.0),
+                280.0,
+                Color32::from_rgba_unmultiplied(108, 203, 95, 14),
+            );
+        }
+
         self.draw_sidebar(ctx);
 
+        let content_bg = if self.theme_mode == ThemeMode::OledBlack {
+            Color32::BLACK
+        } else {
+            CONTENT_BG
+        };
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG).inner_margin(28))
+            .frame(egui::Frame::NONE.fill(content_bg).inner_margin(30))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(err) = &self.error_message {
                         egui::Frame::NONE
-                            .fill(Color32::from_rgb(56, 20, 28))
-                            .stroke(Stroke::new(1.0_f32, ROSE))
+                            .fill(DANGER_BG)
+                            .stroke(Stroke::new(1.0_f32, DANGER))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(12)
                             .show(ui, |ui| {
-                                ui.label(RichText::new(err).color(ROSE));
+                                ui.label(RichText::new(err).color(DANGER));
                             });
                         ui.add_space(12.0);
                     }
@@ -838,67 +931,115 @@ impl eframe::App for SmartCompressApp {
                         Screen::Comparison => self.draw_comparison(ui),
                         Screen::Metadata => self.draw_metadata(ui),
                         Screen::History => self.draw_history(ui),
-                        Screen::Settings => self.draw_settings(ui),
+                        Screen::Settings => self.draw_settings(ctx, ui),
                     }
 
                     ui.add_space(20.0);
-                    ui.label(RichText::new(&self.status_message).size(12.0).color(MUTED));
+                    ui.label(RichText::new(&self.status_message).size(12.0).color(TEXT_TERTIARY));
                 });
             });
 
-        // Mandatory approval popup rendered on top when an item is opened
         self.draw_approval_modal(ctx);
     }
 }
 
-fn card_frame() -> egui::Frame {
-    egui::Frame::NONE
-        .fill(CARD_BG)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(14))
+/// Renders a Fluent / Liquid Glass card with a subtle 1px top-edge specular highlight.
+fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let resp = egui::Frame::NONE
+        .fill(GLASS_TILE)
+        .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(18)
+        .show(ui, add_contents);
+
+    let r = resp.response.rect;
+    ui.painter().line_segment(
+        [egui::pos2(r.left() + 12.0, r.top() + 0.5), egui::pos2(r.right() - 12.0, r.top() + 0.5)],
+        Stroke::new(1.0_f32, GLASS_SPECULAR),
+    );
 }
 
-fn primary_btn(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
+fn fluent_primary_btn(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).font(semibold_font(13.0)).color(ACCENT_INK))
         .fill(ACCENT)
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(130.0, 36.0))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(132.0, 34.0))
 }
 
-fn secondary_btn(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).color(TEXT))
-        .fill(CARD_BG)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(130.0, 36.0))
+fn fluent_secondary_btn(label: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(label).font(semibold_font(13.0)).color(TEXT_PRIMARY))
+        .fill(GLASS_TILE)
+        .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(132.0, 34.0))
 }
 
 fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{key}:")).strong().color(MUTED));
-        ui.label(RichText::new(value).color(TEXT));
+        ui.label(RichText::new(format!("{key}:")).font(semibold_font(13.0)).color(TEXT_TERTIARY));
+        ui.label(RichText::new(value).color(TEXT_PRIMARY));
     });
     ui.add_space(4.0);
 }
 
-fn apply_obsidian_theme(ctx: &egui::Context) {
+fn display_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("display".into()))
+}
+
+fn semibold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+fn install_rustyfiles_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "inal_regular".to_owned(),
+        FontData::from_static(include_bytes!("../assets/fonts/InalSans-Regular.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "inal_semibold".to_owned(),
+        FontData::from_static(include_bytes!("../assets/fonts/InalSans-SemiBold.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "bricolage_semibold".to_owned(),
+        FontData::from_static(include_bytes!("../assets/fonts/BricolageGrotesque-SemiBold.otf")).into(),
+    );
+
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "inal_regular".to_owned());
+
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), vec!["inal_semibold".to_owned()]);
+    fonts
+        .families
+        .insert(FontFamily::Name("display".into()), vec!["bricolage_semibold".to_owned(), "inal_semibold".to_owned()]);
+
+    ctx.set_fonts(fonts);
+}
+
+fn apply_fluent_glass_theme(ctx: &egui::Context, mode: ThemeMode) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG;
-    visuals.panel_fill = BG;
-    visuals.override_text_color = Some(TEXT);
-    visuals.widgets.noninteractive.bg_fill = CARD_BG;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 34, 52);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 50, 76);
+    visuals.window_fill = if mode == ThemeMode::OledBlack { Color32::BLACK } else { WINDOW_BG };
+    visuals.panel_fill = if mode == ThemeMode::OledBlack { Color32::BLACK } else { CONTENT_BG };
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_fill = GLASS_TILE;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+    visuals.widgets.hovered.bg_fill = GLASS_HOVER;
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
     visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_INK);
     ctx.set_visuals(visuals);
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SmartCompress — Pure Rust")
+            .with_title("SmartCompress — Fluent Glass (Pure Rust)")
             .with_inner_size([1160.0, 760.0])
             .with_min_inner_size([840.0, 560.0]),
         ..Default::default()
