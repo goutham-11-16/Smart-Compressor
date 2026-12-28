@@ -278,7 +278,7 @@ impl SmartCompressApp {
     fn draw_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("sidebar")
             .exact_width(240.0)
-            .frame(egui::Frame::NONE.fill(SIDEBAR_BG).stroke(Stroke::new(1.0, BORDER)).inner_margin(16))
+            .frame(egui::Frame::NONE.fill(SIDEBAR_BG).stroke(Stroke::new(1.0_f32, BORDER)).inner_margin(16))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
@@ -292,7 +292,7 @@ impl SmartCompressApp {
                     );
                     ui.vertical(|ui| {
                         ui.label(RichText::new("SmartCompress").size(15.5).strong().color(TEXT));
-                        ui.label(RichText::new("● Offline · Pure Rust").size(11.0).color(EMERALD));
+                        ui.horizontal(|ui| { let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover()); ui.painter().circle_filled(dot.center(), 3.2_f32, EMERALD); ui.label(RichText::new("Offline · Pure Rust").size(11.0).color(EMERALD)); });
                     });
                 });
 
@@ -320,9 +320,11 @@ impl SmartCompressApp {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     card_frame().show(ui, |ui| {
-                        ui.label(RichText::new("SmartCompress Core v0.1").size(11.5).strong().color(TEXT));
-                        ui.label(RichText::new("100% Native Rust · egui").size(11.0).color(MUTED));
-                        ui.label(RichText::new("Originals never overwritten").size(11.0).color(EMERALD));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("SmartCompress Core v0.1").size(11.5).strong().color(TEXT));
+                            ui.label(RichText::new("100% Native Rust · egui").size(11.0).color(MUTED));
+                            ui.label(RichText::new("Originals never overwritten").size(11.0).color(EMERALD));
+                        });
                     });
                 });
             });
@@ -332,7 +334,7 @@ impl SmartCompressApp {
         let active = self.screen == target;
         let fill = if active { Color32::from_rgb(27, 45, 78) } else { Color32::TRANSPARENT };
         let text_color = if active { TEXT } else { MUTED };
-        let stroke = if active { Stroke::new(1.0, ACCENT) } else { Stroke::NONE };
+        let stroke = if active { Stroke::new(1.0_f32, ACCENT) } else { Stroke::NONE };
 
         let btn = egui::Button::new(RichText::new(label).size(13.5).color(text_color))
             .fill(fill)
@@ -579,12 +581,12 @@ impl SmartCompressApp {
         // Privacy guarantee banner
         egui::Frame::NONE
             .fill(Color32::from_rgb(12, 34, 28))
-            .stroke(Stroke::new(1.0, EMERALD))
+            .stroke(Stroke::new(1.0_f32, EMERALD))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new("🔒 Zero passwords stored or transmitted · OAuth 2.0 PKCE runs in your browser · Tokens stay in memory only and wipe on Sign Out · Originals never overwritten.")
+                    RichText::new("Zero passwords stored or transmitted · OAuth 2.0 PKCE runs in your browser · Tokens stay in memory only and wipe on Sign Out · Originals never overwritten.")
                         .size(12.0)
                         .color(EMERALD),
                 );
@@ -676,7 +678,7 @@ impl SmartCompressApp {
                 for item in &self.photos_items {
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(24, 33, 50))
-                        .stroke(Stroke::new(1.0, BORDER))
+                        .stroke(Stroke::new(1.0_f32, BORDER))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(12)
                         .show(ui, |ui| {
@@ -729,7 +731,7 @@ impl SmartCompressApp {
             .frame(
                 egui::Frame::NONE
                     .fill(CARD_BG)
-                    .stroke(Stroke::new(1.5, ACCENT))
+                    .stroke(Stroke::new(1.5_f32, ACCENT))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(20),
             )
@@ -764,7 +766,7 @@ impl SmartCompressApp {
                 ui.add_space(8.0);
                 ui.label(RichText::new(&popup.strategy_reason).size(12.0).color(MUTED));
                 ui.add_space(8.0);
-                ui.label(RichText::new(format!("🔒 {}", popup.security_note)).size(11.5).color(EMERALD));
+                ui.label(RichText::new(format!("{}", popup.security_note)).size(11.5).color(EMERALD));
                 ui.add_space(14.0);
 
                 ui.horizontal(|ui| {
@@ -804,7 +806,7 @@ impl SmartCompressApp {
 impl eframe::App for SmartCompressApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
-        if self.is_busy {
+        if self.is_busy || self.capabilities.is_none() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
@@ -817,7 +819,7 @@ impl eframe::App for SmartCompressApp {
                     if let Some(err) = &self.error_message {
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(56, 20, 28))
-                            .stroke(Stroke::new(1.0, ROSE))
+                            .stroke(Stroke::new(1.0_f32, ROSE))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(12)
                             .show(ui, |ui| {
@@ -852,7 +854,7 @@ impl eframe::App for SmartCompressApp {
 fn card_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(CARD_BG)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(18)
 }
@@ -867,7 +869,7 @@ fn primary_btn(label: &str) -> egui::Button<'_> {
 fn secondary_btn(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).color(TEXT))
         .fill(CARD_BG)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(130.0, 36.0))
 }
@@ -886,7 +888,7 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
     visuals.panel_fill = BG;
     visuals.override_text_color = Some(TEXT);
     visuals.widgets.noninteractive.bg_fill = CARD_BG;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 34, 52);
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 50, 76);
     visuals.selection.bg_fill = ACCENT;
