@@ -9,6 +9,7 @@ members = [
     "crates/job-manager",
     "crates/hardware-detection",
     "crates/verification-engine",
+    "crates/google-photos",
     "apps/smartcompress-desktop",
     "apps/smartcompress-mobile",
 ]
@@ -39,3 +40,4 @@ job-manager = { path = "crates/job-manager" }
 hardware-detection = { path = "crates/hardware-detection" }
 verification-engine = { path = "crates/verification-engine" }
 smartcompress-core = { path = "crates/smartcompress-core" }
+google-photos = { path = "crates/google-photos" }

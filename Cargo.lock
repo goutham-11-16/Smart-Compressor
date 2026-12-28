@@ -1423,6 +1423,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "google-photos"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "smartcompress-core",
+ "thiserror 2.0.24",
+ "uuid",
+]
+
+[[package]]
 name = "gpu-alloc"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2981,6 +2993,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "google-photos",
  "serde",
  "serde_json",
  "smartcompress-core",

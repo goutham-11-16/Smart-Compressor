@@ -1,4 +1,8 @@
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
+use google_photos::{
+    scan_local_folder, ApprovalPopupData, GooglePhotosItem, InMemorySession, MediaKind,
+    OAuthPkceConfig, PkceChallenge,
+};
 use smartcompress_core::{
     analyze_video, detect_encoders, estimate_compression, start_compression, CheckStatus,
     CodecFamily, CompressionEstimate, CompressionMode, CompressionOutcome, CompressionRequest,
@@ -24,6 +28,7 @@ const ROSE: Color32 = Color32::from_rgb(244, 63, 94);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Dashboard,
+    GooglePhotos,
     Details,
     Auto,
     Manual,
@@ -63,6 +68,14 @@ struct SmartCompressApp {
     error_message: Option<String>,
     is_busy: bool,
 
+    // Google Photos (zero password storage, in-memory token only)
+    oauth_client_id: String,
+    oauth_auth_url: Option<String>,
+    session: Option<InMemorySession>,
+    photos_folder: String,
+    photos_items: Vec<GooglePhotosItem>,
+    pending_approval: Option<ApprovalPopupData>,
+
     job_manager: Arc<JobManager>,
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
@@ -77,6 +90,9 @@ impl SmartCompressApp {
             let res = detect_encoders().map_err(|e| e.to_string());
             let _ = tx_init.send(WorkerEvent::Capabilities(res));
         });
+
+        let default_folder = "tests/sample-videos".to_string();
+        let initial_items = scan_local_folder(&PathBuf::from(&default_folder)).unwrap_or_default();
 
         Self {
             screen: Screen::Dashboard,
@@ -98,6 +114,12 @@ impl SmartCompressApp {
             status_message: "Detecting local media tools & encoders...".to_string(),
             error_message: None,
             is_busy: false,
+            oauth_client_id: String::new(),
+            oauth_auth_url: None,
+            session: None,
+            photos_folder: default_folder,
+            photos_items: initial_items,
+            pending_approval: None,
             job_manager: Arc::new(JobManager::new()),
             tx,
             rx,
@@ -280,6 +302,7 @@ impl SmartCompressApp {
 
                 ui.label(RichText::new("WORKSPACE").size(10.0).strong().color(MUTED));
                 self.nav_button(ui, Screen::Dashboard, "Dashboard");
+                self.nav_button(ui, Screen::GooglePhotos, "Google Photos");
                 self.nav_button(ui, Screen::Details, "Video details");
                 self.nav_button(ui, Screen::Auto, "Smart Auto");
                 self.nav_button(ui, Screen::Manual, "Manual settings");
@@ -543,6 +566,239 @@ impl SmartCompressApp {
             }
         });
     }
+    fn draw_google_photos(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("GOOGLE PHOTOS · SECURE PKCE & LOCAL MODE").size(11.0).strong().color(ACCENT));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Google Photos Library").size(26.0).strong().color(TEXT));
+        ui.label(
+            RichText::new("Open any photo or video to see an automatic compression & metadata approval popup before anything runs.")
+                .color(MUTED),
+        );
+        ui.add_space(14.0);
+
+        // Privacy guarantee banner
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(12, 34, 28))
+            .stroke(Stroke::new(1.0, EMERALD))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("🔒 Zero passwords stored or transmitted · OAuth 2.0 PKCE runs in your browser · Tokens stay in memory only and wipe on Sign Out · Originals never overwritten.")
+                        .size(12.0)
+                        .color(EMERALD),
+                );
+            });
+        ui.add_space(14.0);
+
+        // OAuth 2.0 PKCE Sign-In card (NO password field anywhere)
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Google Account Sign-In (OAuth 2.0 PKCE)").size(15.0).strong().color(TEXT));
+            ui.label(
+                RichText::new("SmartCompress never asks for your Google password. Sign-in opens Google directly using the Photos Picker API scope.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+            if let Some(session) = &self.session {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Signed in (in-memory only): {}",
+                            session.email_hint().unwrap_or("Google Account")
+                        ))
+                        .color(EMERALD),
+                    );
+                });
+                ui.add_space(8.0);
+                if ui.add(secondary_btn("Sign Out & Wipe Token")).clicked() {
+                    if let Some(mut s) = self.session.take() {
+                        s.wipe();
+                    }
+                    self.oauth_auth_url = None;
+                    self.status_message = "Signed out — in-memory OAuth token securely wiped.".to_string();
+                }
+            } else {
+                ui.label(RichText::new("Google Cloud Desktop OAuth Client ID (public, no secret needed):").size(12.0).color(MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.oauth_client_id)
+                        .hint_text("xxxx.apps.googleusercontent.com")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+                if ui.add(primary_btn("Generate Secure Sign-In Link (PKCE)")).clicked() {
+                    match OAuthPkceConfig::for_desktop(self.oauth_client_id.clone(), 53123) {
+                        Ok(cfg) => {
+                            let pkce = PkceChallenge::generate();
+                            let url = pkce.build_auth_url(&cfg);
+                            self.oauth_auth_url = Some(url);
+                            self.error_message = None;
+                            self.status_message = "PKCE OAuth link ready — open it in your browser to sign in directly with Google.".to_string();
+                        }
+                        Err(e) => {
+                            self.error_message = Some(e.to_string());
+                        }
+                    }
+                }
+                if let Some(url) = &self.oauth_auth_url {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Open in your system browser (no password ever enters SmartCompress):").size(11.5).color(MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut url.clone()).desired_width(f32::INFINITY));
+                }
+            }
+        });
+
+        ui.add_space(14.0);
+
+        // Local Google Photos / Takeout folder browser
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Browse Google Photos / Takeout Folder (100% Offline)").size(15.0).strong().color(TEXT));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.photos_folder).desired_width(420.0));
+                if ui.add(secondary_btn("Scan Folder")).clicked() {
+                    match scan_local_folder(&PathBuf::from(self.photos_folder.trim())) {
+                        Ok(items) => {
+                            self.status_message = format!("Loaded {} item(s) locally.", items.len());
+                            self.photos_items = items;
+                            self.error_message = None;
+                        }
+                        Err(e) => self.error_message = Some(e.to_string()),
+                    }
+                }
+            });
+            ui.add_space(12.0);
+
+            if self.photos_items.is_empty() {
+                ui.label(RichText::new("No photos or videos found in this folder.").color(MUTED));
+            } else {
+                let mut clicked_item: Option<GooglePhotosItem> = None;
+                for item in &self.photos_items {
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(24, 33, 50))
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let badge = match item.kind {
+                                    MediaKind::Video => "VIDEO",
+                                    MediaKind::Photo => "PHOTO",
+                                };
+                                ui.label(RichText::new(badge).size(10.5).strong().color(ACCENT));
+                                ui.label(RichText::new(&item.filename).strong().color(TEXT));
+                                ui.label(RichText::new(format!("{:.2} MB", item.size_bytes as f64 / 1_048_576.0)).color(MUTED));
+                                if item.is_hdr {
+                                    ui.label(RichText::new("HDR").size(10.5).strong().color(AMBER));
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add(primary_btn("Open & Preview")).clicked() {
+                                        clicked_item = Some(item.clone());
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                if let Some(item) = clicked_item {
+                    // Automatically trigger the mandatory approval popup with full data!
+                    self.pending_approval = Some(ApprovalPopupData::build_for_item(
+                        item,
+                        self.profile,
+                        self.allow_hardware,
+                    ));
+                }
+            }
+        });
+    }
+
+    fn draw_approval_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut popup) = self.pending_approval.take() else {
+            return;
+        };
+
+        let mut close_modal = false;
+        let mut approve_compress = false;
+
+        egui::Window::new("Compress this item? — User Approval Required")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([520.0, 340.0])
+            .frame(
+                egui::Frame::NONE
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.5, ACCENT))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(20),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&popup.item.filename).size(18.0).strong().color(TEXT));
+                ui.add_space(6.0);
+                kv_row(ui, "Type", match popup.item.kind { MediaKind::Video => "Video", MediaKind::Photo => "Photo" });
+                kv_row(ui, "Original Size", &format!("{:.2} MB", popup.item.size_bytes as f64 / 1_048_576.0));
+                kv_row(
+                    ui,
+                    "Estimated Size",
+                    &format!(
+                        "{:.2} MB (save ~{:.1}%)",
+                        popup.estimated_output_bytes as f64 / 1_048_576.0,
+                        popup.estimated_savings_percent
+                    ),
+                );
+                if let (Some(w), Some(h)) = (popup.item.width, popup.item.height) {
+                    kv_row(ui, "Resolution", &format!("{w} × {h}"));
+                }
+                if let Some(ref c) = popup.item.codec {
+                    kv_row(ui, "Codec", c);
+                }
+                if let Some(ref dt) = popup.item.creation_time {
+                    kv_row(ui, "Recording Date", dt);
+                }
+                if popup.item.is_hdr {
+                    kv_row(ui, "HDR", "Yes — 10-bit color profile will be preserved");
+                }
+                kv_row(ui, "Recommended Engine", &popup.recommended_encoder);
+                kv_row(ui, "Target Quality", &popup.target_quality);
+                ui.add_space(8.0);
+                ui.label(RichText::new(&popup.strategy_reason).size(12.0).color(MUTED));
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("🔒 {}", popup.security_note)).size(11.5).color(EMERALD));
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    if ui.add(primary_btn("Approve & Compress")).clicked() {
+                        popup.user_approved = true;
+                        approve_compress = true;
+                        close_modal = true;
+                    }
+                    if ui.add(secondary_btn("Cancel / Keep Original")).clicked() {
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if approve_compress && popup.ensure_approved().is_ok() {
+            if let Some(src_path) = popup.item.local_path {
+                let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+                let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+                let out_path = src_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join(format!("optimized_{stem}.{ext}"));
+                self.input_path = src_path.display().to_string();
+                self.output_path = out_path.display().to_string();
+                if popup.item.kind == MediaKind::Video {
+                    self.trigger_compress();
+                } else {
+                    self.status_message = format!("Approved photo {} — ready for lossless-metadata export.", popup.item.filename);
+                }
+            }
+        } else if !close_modal {
+            self.pending_approval = Some(popup);
+        }
+    }
 }
 
 impl eframe::App for SmartCompressApp {
@@ -572,6 +828,7 @@ impl eframe::App for SmartCompressApp {
 
                     match self.screen {
                         Screen::Dashboard => self.draw_dashboard(ui),
+                        Screen::GooglePhotos => self.draw_google_photos(ui),
                         Screen::Details => self.draw_details(ui),
                         Screen::Auto => self.draw_auto(ui),
                         Screen::Manual => self.draw_manual(ui),
@@ -586,6 +843,9 @@ impl eframe::App for SmartCompressApp {
                     ui.label(RichText::new(&self.status_message).size(12.0).color(MUTED));
                 });
             });
+
+        // Mandatory approval popup rendered on top when an item is opened
+        self.draw_approval_modal(ctx);
     }
 }
 

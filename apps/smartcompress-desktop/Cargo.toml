@@ -12,5 +12,6 @@ path = "src/main.rs"
 eframe = { version = "0.31", default-features = true, features = ["glow", "x11", "wayland"] }
 egui = "0.31"
 smartcompress-core.workspace = true
+google-photos.workspace = true
 serde.workspace = true
 serde_json.workspace = true
