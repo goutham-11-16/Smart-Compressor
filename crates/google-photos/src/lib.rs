@@ -8,6 +8,9 @@
 //!   local Google Takeout folder import completely offline.
 //! - Requires explicit user approval (`ApprovalRequest`) before compressing any item.
 
+pub mod safe_replace;
+pub use safe_replace::{GateStatus, SafeReplaceState, SafetyError};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use smartcompress_core::{analyze_video, estimate_compression, CompressionMode, QualityProfile};
