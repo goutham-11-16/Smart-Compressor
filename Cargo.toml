@@ -11,6 +11,7 @@ members = [
     "crates/verification-engine",
     "crates/google-photos",
     "apps/smartcompress-desktop",
+    "apps/smartcompress-browser",
     "apps/smartcompress-mobile",
 ]
 

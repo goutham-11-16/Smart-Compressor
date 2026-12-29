@@ -1,8 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke, Vec2};
 use google_photos::{
-    open_in_system_browser, scan_local_folder, ApprovalPopupData, GateStatus, GooglePhotosItem,
-    InMemorySession, MediaKind, OAuthPkceConfig, PkceChallenge, SafeReplaceState,
-    GOOGLE_PHOTOS_HOME_URL, GOOGLE_PHOTOS_LOGIN_URL,
+    open_embedded_google_photos, scan_local_folder, ApprovalPopupData, GateStatus,
+    GooglePhotosItem, InMemorySession, MediaKind, OAuthPkceConfig, PkceChallenge, SafeReplaceState,
 };
 use smartcompress_core::{
     analyze_video, detect_encoders, estimate_compression, start_compression, CheckStatus,
@@ -705,18 +704,28 @@ impl SmartCompressApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.add(fluent_primary_btn("Sign In & Open Google Photos")).clicked() {
-                    match open_in_system_browser(GOOGLE_PHOTOS_LOGIN_URL) {
-                        Ok(()) => {
+                    match open_embedded_google_photos("login") {
+                        Ok(mode) => {
                             self.error_message = None;
-                            self.status_message = "Opened Google Photos sign-in in your browser session (2FA & passkeys supported).".to_string();
+                            self.status_message = if mode == "embedded" {
+                                "Opened Google Photos inside SmartCompress embedded browser window (2FA & passkeys supported).".to_string()
+                            } else {
+                                "Opened Google Photos sign-in in system browser (build smartcompress-browser for embedded view).".to_string()
+                            };
                         }
-                        Err(e) => self.error_message = Some(format!("Could not open browser: {e}")),
+                        Err(e) => self.error_message = Some(format!("Could not open embedded browser: {e}")),
                     }
                 }
                 if ui.add(fluent_secondary_btn("Open Library")).clicked() {
-                    match open_in_system_browser(GOOGLE_PHOTOS_HOME_URL) {
-                        Ok(()) => self.status_message = "Opened photos.google.com in your browser session.".to_string(),
-                        Err(e) => self.error_message = Some(format!("Could not open browser: {e}")),
+                    match open_embedded_google_photos("library") {
+                        Ok(mode) => {
+                            self.status_message = if mode == "embedded" {
+                                "Opened photos.google.com inside SmartCompress embedded browser window.".to_string()
+                            } else {
+                                "Opened photos.google.com in system browser.".to_string()
+                            };
+                        }
+                        Err(e) => self.error_message = Some(format!("Could not open embedded browser: {e}")),
                     }
                 }
                 if self.session.is_some() && ui.add(fluent_secondary_btn("Sign Out & Wipe Token")).clicked() {
@@ -861,7 +870,7 @@ impl SmartCompressApp {
                             ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 if ui.add(fluent_primary_btn("Open Google Photos to Review & Delete")).clicked() {
-                                    let _ = open_in_system_browser(GOOGLE_PHOTOS_HOME_URL);
+                                    let _ = open_embedded_google_photos("library");
                                 }
                                 if ui.add(fluent_secondary_btn("Done (Keep Original)")).clicked() {
                                     state.user_reviewed = true;

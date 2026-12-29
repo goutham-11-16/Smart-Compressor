@@ -51,6 +51,32 @@ pub fn open_in_system_browser(url: &str) -> Result<(), GooglePhotosError> {
     Ok(())
 }
 
+/// Launches the pure-Rust embedded `smartcompress-browser` WebView window right next to
+/// the current executable so Google Photos opens inside SmartCompress (no external Chrome/Firefox).
+/// Falls back to the system browser only if the embedded browser binary is not built yet.
+pub fn open_embedded_google_photos(mode: &str) -> Result<String, GooglePhotosError> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bin_name = if cfg!(windows) {
+                "smartcompress-browser.exe"
+            } else {
+                "smartcompress-browser"
+            };
+            let candidate = dir.join(bin_name);
+            if candidate.exists() {
+                std::process::Command::new(&candidate).arg(mode).spawn()?;
+                return Ok("embedded".to_string());
+            }
+        }
+    }
+    let fallback_url = match mode {
+        "library" | "home" => GOOGLE_PHOTOS_HOME_URL,
+        _ => GOOGLE_PHOTOS_LOGIN_URL,
+    };
+    open_in_system_browser(fallback_url)?;
+    Ok("system_browser_fallback".to_string())
+}
+
 #[derive(Debug, Error)]
 pub enum GooglePhotosError {
     #[error("Google OAuth Client ID is required (use your own Google Cloud Desktop OAuth client)")]
