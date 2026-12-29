@@ -1,0 +1,8 @@
+target/
+.git/
+tests/sample-videos/*.mp4
+tests/sample-videos/*.mov
+tests/sample-videos/*.mkv
+tests/sample-videos/jobs/
+*.metadata.json
+verification_report.json

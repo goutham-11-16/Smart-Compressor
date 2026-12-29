@@ -201,8 +201,13 @@ impl SmartCompressApp {
                 WorkerEvent::Compressed(Err(e)) => {
                     self.is_compressing = false;
                     self.live_progress = None;
-                    self.error_message = Some(e);
-                    self.status_message = "Compression failed — original video untouched.".to_string();
+                    if e.to_ascii_lowercase().contains("cancelled") {
+                        self.error_message = None;
+                        self.status_message = "Compression cancelled — original video untouched.".to_string();
+                    } else {
+                        self.error_message = Some(e);
+                        self.status_message = "Compression failed — original video untouched.".to_string();
+                    }
                 }
                 WorkerEvent::SafeReplaceResult(Ok(state)) => {
                     self.is_compressing = false;
@@ -568,16 +573,28 @@ impl SmartCompressApp {
         }
     }
 
-    fn draw_processing(&self, ui: &mut egui::Ui) {
+    fn draw_processing(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Processing").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.add_space(14.0);
 
         if self.is_compressing {
-            let name = self.current_job_name.as_deref().unwrap_or("video");
+            let name = self.current_job_name.as_deref().unwrap_or("video").to_string();
+            let mut cancel_clicked = false;
             glass_card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(RichText::new(format!("Compressing {name}")).font(semibold_font(16.0)).color(TEXT_PRIMARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cancel_btn = egui::Button::new(
+                            RichText::new("Cancel").font(semibold_font(13.0)).color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(196, 43, 28))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(96.0, 32.0));
+                        if ui.add(cancel_btn).clicked() {
+                            cancel_clicked = true;
+                        }
+                    });
                 });
                 ui.add_space(12.0);
 
@@ -605,10 +622,17 @@ impl SmartCompressApp {
                     ui.label(RichText::new("Preparing encoder & restoring metadata...").color(TEXT_SECONDARY));
                 }
             });
+
+            if cancel_clicked {
+                self.job_manager.cancel_all();
+                self.is_compressing = false;
+                self.live_progress = None;
+                self.status_message = "Compression cancelled — original video untouched.".to_string();
+            }
         } else {
             glass_card(ui, |ui| {
                 ui.label(RichText::new("No active compression job.").font(semibold_font(14.5)).color(TEXT_PRIMARY));
-                ui.label(RichText::new("Pick a video on the Dashboard and click Start Compression — live progress, ETA, and duration appear here.").color(TEXT_SECONDARY));
+                ui.label(RichText::new("Pick a video on the Dashboard and click Start Compression — live progress, ETA, duration, and Cancel appear here.").color(TEXT_SECONDARY));
             });
         }
     }

@@ -165,18 +165,18 @@ pub fn select_strategy(
         .ok_or(CompressionError::NoEncoderAvailable(desired_codec))?;
 
     let (crf, preset) = match (profile, enc.codec) {
-        (QualityProfile::MaxQuality, CodecFamily::H264) => (18, "slow"),
-        (QualityProfile::MaxQuality, CodecFamily::Hevc) => (20, "slow"),
-        (QualityProfile::MaxQuality, CodecFamily::Av1) => (24, "6"),
-        (QualityProfile::Balanced, CodecFamily::H264) => (22, "medium"),
-        (QualityProfile::Balanced, CodecFamily::Hevc) => (24, "medium"),
-        (QualityProfile::Balanced, CodecFamily::Av1) => (29, "6"),
-        (QualityProfile::MaxSavings, CodecFamily::H264) => (26, "medium"),
-        (QualityProfile::MaxSavings, CodecFamily::Hevc) => (28, "medium"),
-        (QualityProfile::MaxSavings, CodecFamily::Av1) => (34, "6"),
-        (QualityProfile::Custom, CodecFamily::H264) => (22, "medium"),
-        (QualityProfile::Custom, CodecFamily::Hevc) => (24, "medium"),
-        (QualityProfile::Custom, CodecFamily::Av1) => (29, "6"),
+        (QualityProfile::MaxQuality, CodecFamily::H264) => (18, "medium"),
+        (QualityProfile::MaxQuality, CodecFamily::Hevc) => (20, "medium"),
+        (QualityProfile::MaxQuality, CodecFamily::Av1) => (24, "7"),
+        (QualityProfile::Balanced, CodecFamily::H264) => (22, "fast"),
+        (QualityProfile::Balanced, CodecFamily::Hevc) => (24, "fast"),
+        (QualityProfile::Balanced, CodecFamily::Av1) => (29, "8"),
+        (QualityProfile::MaxSavings, CodecFamily::H264) => (26, "faster"),
+        (QualityProfile::MaxSavings, CodecFamily::Hevc) => (28, "faster"),
+        (QualityProfile::MaxSavings, CodecFamily::Av1) => (34, "9"),
+        (QualityProfile::Custom, CodecFamily::H264) => (22, "fast"),
+        (QualityProfile::Custom, CodecFamily::Hevc) => (24, "fast"),
+        (QualityProfile::Custom, CodecFamily::Av1) => (29, "8"),
     };
 
     let reason = if analysis.video.is_hdr {
@@ -323,8 +323,11 @@ pub fn encode_video_with_progress(
     // Map primary video and optional audio streams
     cmd.args(["-map", "0:v:0", "-map", "0:a?"]);
 
-    // Video codec and encoder
-    cmd.args(["-c:v", &strategy.encoder_name]);
+    // Video codec and encoder with full multi-core threading
+    cmd.args(["-threads", "0", "-c:v", &strategy.encoder_name]);
+    if strategy.encoder_name == "libx265" {
+        cmd.args(["-x265-params", "pools=+"]);
+    }
 
     if let Some(bitrate) = strategy.target_bitrate_kbps {
         cmd.args(["-b:v", &format!("{}k", bitrate)]);

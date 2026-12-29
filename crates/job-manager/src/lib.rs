@@ -124,6 +124,22 @@ impl JobManager {
         Ok(())
     }
 
+    pub fn cancel_all(&self) {
+        if let Ok(flags) = self.cancel_flags.lock() {
+            for flag in flags.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut jobs) = self.jobs.lock() {
+            for job in jobs.values_mut() {
+                if !matches!(job.status, JobStatus::Completed | JobStatus::Failed | JobStatus::Cancelled) {
+                    job.status = JobStatus::Cancelled;
+                    job.updated_at = Utc::now();
+                }
+            }
+        }
+    }
+
     pub fn list_jobs(&self) -> Vec<JobRecord> {
         self.jobs
             .lock()

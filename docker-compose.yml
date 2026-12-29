@@ -1,0 +1,22 @@
+services:
+  smartcompress:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: smartcompress:latest
+    container_name: smartcompress
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+      - XDG_DATA_HOME=/config
+    volumes:
+      # Mount your host videos folder so originals stay safe and outputs persist
+      - ./videos:/data
+      # Persist the isolated Google Photos browser profile inside Docker
+      - smartcompress_profile:/config
+      # Forward X11 display for native GUI rendering on Linux hosts
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    network_mode: host
+    restart: "no"
+
+volumes:
+  smartcompress_profile:
