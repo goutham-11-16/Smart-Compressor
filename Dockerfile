@@ -1,5 +1,5 @@
 # Stage 1: Build SmartCompress (100% pure Rust) with all native dependencies preinstalled
-FROM rust:1.85-bookworm AS builder
+FROM rust:1-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
