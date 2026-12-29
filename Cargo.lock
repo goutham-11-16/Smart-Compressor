@@ -4182,6 +4182,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "smartcompress-browser",
  "smartcompress-core",
 ]
 

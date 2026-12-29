@@ -69,12 +69,11 @@ pub fn open_embedded_google_photos(mode: &str) -> Result<String, GooglePhotosErr
             }
         }
     }
-    let fallback_url = match mode {
-        "library" | "home" => GOOGLE_PHOTOS_HOME_URL,
-        _ => GOOGLE_PHOTOS_LOGIN_URL,
-    };
-    open_in_system_browser(fallback_url)?;
-    Ok("system_browser_fallback".to_string())
+    let _ = mode;
+    Err(GooglePhotosError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "Embedded browser binary not found next to executable. Run: cargo build -p smartcompress-browser",
+    )))
 }
 
 #[derive(Debug, Error)]

@@ -1,8 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke, Vec2};
 use google_photos::{
-    open_embedded_google_photos, open_in_system_browser, scan_local_folder, ApprovalPopupData,
-    GateStatus, GooglePhotosItem, InMemorySession, MediaKind, OAuthPkceConfig, PkceChallenge,
-    SafeReplaceState,
+    open_in_system_browser, scan_local_folder, ApprovalPopupData, GateStatus, GooglePhotosItem,
+    InMemorySession, MediaKind, OAuthPkceConfig, PkceChallenge, SafeReplaceState,
 };
 use smartcompress_core::{
     analyze_video, detect_encoders, extract_metadata, start_compression_with_progress, CheckStatus,
@@ -787,23 +786,23 @@ impl SmartCompressApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.add(fluent_primary_btn("Sign In & Open Google Photos")).clicked() {
-                    match open_embedded_google_photos("login") {
-                        Ok(mode) => {
+                    match launch_embedded_browser("login") {
+                        Ok(()) => {
                             self.error_message = None;
-                            self.status_message = if mode == "embedded" {
-                                "Opened Google Photos inside SmartCompress isolated browser.".to_string()
-                            } else {
-                                "Opened Google Photos in system browser (build smartcompress-browser for embedded view).".to_string()
-                            };
+                            self.status_message =
+                                "Opened Google Photos inside SmartCompress embedded browser (isolated session)."
+                                    .to_string();
                         }
-                        Err(e) => self.error_message = Some(format!("Could not open browser: {e}")),
+                        Err(e) => self.error_message = Some(format!("Could not open embedded browser: {e}")),
                     }
                 }
                 if ui.add(fluent_secondary_btn("Open Library")).clicked() {
-                    let _ = open_embedded_google_photos("library");
+                    if let Err(e) = launch_embedded_browser("library") {
+                        self.error_message = Some(format!("Could not open embedded browser: {e}"));
+                    }
                 }
                 if ui.add(fluent_secondary_btn("Clear Session")).clicked() {
-                    let _ = open_embedded_google_photos("clear");
+                    let _ = smartcompress_browser::run("clear");
                     if let Some(mut s) = self.session.take() {
                         s.wipe();
                     }
@@ -1176,7 +1175,22 @@ fn apply_fluent_glass_theme(ctx: &egui::Context, mode: ThemeMode) {
     ctx.set_visuals(visuals);
 }
 
+fn launch_embedded_browser(mode: &str) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    std::process::Command::new(exe)
+        .args(["--browser", mode])
+        .spawn()?;
+    Ok(())
+}
+
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--browser") {
+        let mode = args.get(2).map(String::as_str).unwrap_or("login");
+        smartcompress_browser::run(mode).expect("failed to launch embedded Google Photos browser");
+        return Ok(());
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SmartCompress")
