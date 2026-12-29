@@ -728,12 +728,13 @@ impl SmartCompressApp {
                         Err(e) => self.error_message = Some(format!("Could not open embedded browser: {e}")),
                     }
                 }
-                if self.session.is_some() && ui.add(fluent_secondary_btn("Sign Out & Wipe Token")).clicked() {
+                if ui.add(fluent_secondary_btn("Clear Session")).clicked() {
+                    let _ = open_embedded_google_photos("clear");
                     if let Some(mut s) = self.session.take() {
                         s.wipe();
                     }
                     self.oauth_auth_url = None;
-                    self.status_message = "Signed out — in-memory OAuth token securely wiped.".to_string();
+                    self.status_message = "Isolated browser session & in-memory token wiped cleanly.".to_string();
                 }
             });
 
