@@ -267,6 +267,15 @@ pub fn estimate_compression(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncodingProgress {
+    pub processed_seconds: f64,
+    pub total_seconds: f64,
+    pub percent: f64,
+    pub eta_seconds: Option<f64>,
+    pub speed_x: Option<f64>,
+}
+
 pub fn encode_video(
     input_path: &Path,
     output_path: &Path,
@@ -276,6 +285,31 @@ pub fn encode_video(
     include_gps: bool,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<EncodingResult, CompressionError> {
+    encode_video_with_progress(
+        input_path,
+        output_path,
+        analysis,
+        manifest,
+        strategy,
+        include_gps,
+        cancel_flag,
+        None,
+    )
+}
+
+pub fn encode_video_with_progress(
+    input_path: &Path,
+    output_path: &Path,
+    analysis: &MediaAnalysis,
+    manifest: &MetadataManifest,
+    strategy: &CompressionStrategy,
+    include_gps: bool,
+    cancel_flag: Option<&AtomicBool>,
+    mut on_progress: Option<&mut dyn FnMut(EncodingProgress)>,
+) -> Result<EncodingResult, CompressionError> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+
     if let Some(flag) = cancel_flag {
         if flag.load(Ordering::Relaxed) {
             return Err(CompressionError::Cancelled);
@@ -283,7 +317,7 @@ pub fn encode_video(
     }
 
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]);
     cmd.arg("-i").arg(input_path);
 
     // Map primary video and optional audio streams
@@ -362,9 +396,91 @@ pub fn encode_video(
     }
 
     cmd.arg(output_path);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let start = Instant::now();
-    let output = cmd.output().map_err(CompressionError::FfmpegFailed)?;
+    let mut child = cmd.spawn().map_err(CompressionError::FfmpegFailed)?;
+    let total_seconds = analysis.duration_seconds.max(0.0);
+
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        let mut processed_seconds = 0.0_f64;
+        let mut speed_x: Option<f64> = None;
+
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(flag) = cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(output_path);
+                    return Err(CompressionError::Cancelled);
+                }
+            }
+
+            if let Some(val) = line.strip_prefix("out_time_us=") {
+                if let Ok(us) = val.trim().parse::<f64>() {
+                    if us >= 0.0 {
+                        processed_seconds = us / 1_000_000.0;
+                    }
+                }
+            } else if let Some(val) = line.strip_prefix("speed=") {
+                let s = val.trim().trim_end_matches('x');
+                if let Ok(sp) = s.parse::<f64>() {
+                    if sp > 0.0 {
+                        speed_x = Some(sp);
+                    }
+                }
+            } else if line.starts_with("progress=") {
+                let done = line.trim() == "progress=end";
+                let clamped = if done && total_seconds > 0.0 {
+                    total_seconds
+                } else if total_seconds > 0.0 {
+                    processed_seconds.min(total_seconds)
+                } else {
+                    processed_seconds
+                };
+                let percent = if done {
+                    100.0
+                } else if total_seconds > 0.0 {
+                    ((clamped / total_seconds) * 100.0).clamp(0.0, 99.9)
+                } else {
+                    0.0
+                };
+                let eta_seconds = if done {
+                    Some(0.0)
+                } else if total_seconds > clamped {
+                    let elapsed = start.elapsed().as_secs_f64();
+                    if let Some(sp) = speed_x {
+                        Some((total_seconds - clamped) / sp)
+                    } else if clamped > 0.2 && elapsed > 0.2 {
+                        let rate = clamped / elapsed;
+                        Some((total_seconds - clamped) / rate)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ref mut cb) = on_progress {
+                    cb(EncodingProgress {
+                        processed_seconds: clamped,
+                        total_seconds,
+                        percent,
+                        eta_seconds,
+                        speed_x,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut stderr_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_buf);
+    }
+
+    let status = child.wait().map_err(CompressionError::FfmpegFailed)?;
     let elapsed_ms = start.elapsed().as_millis() as u64;
 
     if let Some(flag) = cancel_flag {
@@ -374,10 +490,8 @@ pub fn encode_video(
         }
     }
 
-    if !output.status.success() {
-        return Err(CompressionError::EncodingError(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ));
+    if !status.success() {
+        return Err(CompressionError::EncodingError(stderr_buf));
     }
 
     Ok(EncodingResult {

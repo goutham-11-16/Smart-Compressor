@@ -1,20 +1,22 @@
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, RichText, Stroke, Vec2};
 use google_photos::{
-    open_embedded_google_photos, scan_local_folder, ApprovalPopupData, GateStatus,
-    GooglePhotosItem, InMemorySession, MediaKind, OAuthPkceConfig, PkceChallenge, SafeReplaceState,
+    open_embedded_google_photos, open_in_system_browser, scan_local_folder, ApprovalPopupData,
+    GateStatus, GooglePhotosItem, InMemorySession, MediaKind, OAuthPkceConfig, PkceChallenge,
+    SafeReplaceState,
 };
 use smartcompress_core::{
-    analyze_video, detect_encoders, estimate_compression, start_compression, CheckStatus,
-    CodecFamily, CompressionEstimate, CompressionMode, CompressionOutcome, CompressionRequest,
-    JobManager, ManualOptions, MediaAnalysis, PreservationLevel, QualityProfile,
-    SystemCapabilities,
+    analyze_video, detect_encoders, extract_metadata, start_compression_with_progress, CheckStatus,
+    CompressionMode, CompressionOutcome, CompressionRequest, EncodingProgress, JobManager,
+    MediaAnalysis, MetadataManifest, PreservationLevel, QualityProfile, SystemCapabilities,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 
-// Palette inspired directly by gelenmedya/rustyfiles (Windows 11 Fluent + Liquid Glass + SwiftUI softness)
+const GITHUB_REPO_URL: &str = "https://github.com/goutham-11-16/Smart-Compressor";
+
+// Palette inspired directly by gelenmedya/rustyfiles (Windows 11 Fluent + Transparent Liquid Glass)
 const fn premul(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     let r = ((r as u16 * a as u16) / 255) as u8;
     let g = ((g as u16 * a as u16) / 255) as u8;
@@ -22,37 +24,33 @@ const fn premul(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(r, g, b, a)
 }
 
-const WINDOW_BG: Color32 = Color32::from_rgb(28, 28, 30);          // #1C1C1E Mica base
-const CONTENT_BG: Color32 = premul(20, 20, 22, 232);               // #141416 calm translucent veil
-const SIDEBAR_BG: Color32 = premul(26, 26, 29, 224);               // frosted left rail
-const GLASS_TILE: Color32 = premul(255, 255, 255, 13);             // ~5.1% Fluent CardFill
-const GLASS_TILE_STRONG: Color32 = premul(26, 28, 32, 246);        // elevated modal glass
-const GLASS_HOVER: Color32 = premul(255, 255, 255, 22);            // ~8.6% hover fill
-const GLASS_BORDER: Color32 = premul(255, 255, 255, 24);           // ~9.4% hairline
-const GLASS_SPECULAR: Color32 = premul(255, 255, 255, 42);         // subtle top glass sheen
-const DIVIDER: Color32 = premul(255, 255, 255, 18);
+const WINDOW_BG: Color32 = Color32::from_rgb(22, 24, 29);          // Mica dark glass base
+const CONTENT_BG: Color32 = premul(16, 18, 22, 200);               // Transparent veil letting Mica glow through
+const SIDEBAR_BG: Color32 = premul(24, 26, 32, 188);               // Frosted translucent left rail
+const GLASS_TILE: Color32 = premul(255, 255, 255, 16);             // Fluent translucent CardFill
+const GLASS_TILE_STRONG: Color32 = premul(24, 26, 32, 238);        // Elevated modal glass
+const GLASS_HOVER: Color32 = premul(255, 255, 255, 26);            // Hover wash
+const GLASS_BORDER: Color32 = premul(255, 255, 255, 30);           // Crisp glass hairline
+const GLASS_SPECULAR: Color32 = premul(255, 255, 255, 62);         // Top-edge liquid glass highlight
+const DIVIDER: Color32 = premul(255, 255, 255, 20);
 
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(240, 240, 242);    // ~94% white
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(184, 188, 196);  // ~70% white
-const TEXT_TERTIARY: Color32 = Color32::from_rgb(128, 132, 140);   // ~46% white
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 244, 248);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(186, 192, 202);
+const TEXT_TERTIARY: Color32 = Color32::from_rgb(132, 138, 148);
 
-const ACCENT: Color32 = Color32::from_rgb(96, 205, 255);           // #60CDFF rustyfiles Fluent Sky Cyan
-const ACCENT_INK: Color32 = Color32::from_rgb(12, 14, 18);         // dark text on light accent (Fluent rule)
-const EMERALD: Color32 = Color32::from_rgb(108, 203, 95);          // Fluent green
-const AMBER: Color32 = Color32::from_rgb(252, 225, 0);             // Fluent amber/gold
-const DANGER: Color32 = Color32::from_rgb(255, 153, 164);          // Fluent soft danger ink
-const DANGER_BG: Color32 = premul(196, 43, 28, 42);
+const ACCENT: Color32 = Color32::from_rgb(96, 205, 255);           // #60CDFF rustyfiles Sky Cyan
+const ACCENT_INK: Color32 = Color32::from_rgb(10, 12, 16);
+const EMERALD: Color32 = Color32::from_rgb(108, 203, 95);
+const AMBER: Color32 = Color32::from_rgb(252, 225, 0);
+const DANGER: Color32 = Color32::from_rgb(255, 153, 164);
+const DANGER_BG: Color32 = premul(196, 43, 28, 46);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Dashboard,
     GooglePhotos,
-    Details,
-    Auto,
-    Manual,
     Processing,
-    Comparison,
-    Metadata,
+    MetadataReport,
     History,
     Settings,
 }
@@ -65,8 +63,8 @@ enum ThemeMode {
 
 enum WorkerEvent {
     Capabilities(Result<SystemCapabilities, String>),
-    Analysis(Result<MediaAnalysis, String>),
-    Estimate(Result<CompressionEstimate, String>),
+    Analyzed(Result<(MediaAnalysis, MetadataManifest), String>),
+    Progress(EncodingProgress),
     Compressed(Result<CompressionOutcome, String>),
     SafeReplaceResult(Result<SafeReplaceState, String>),
 }
@@ -74,25 +72,30 @@ enum WorkerEvent {
 struct SmartCompressApp {
     screen: Screen,
     theme_mode: ThemeMode,
+
+    // Streamlined Dashboard state
     input_path: String,
     output_path: String,
-    mode: CompressionMode,
-    profile: QualityProfile,
-    manual_codec: CodecFamily,
-    manual_crf: u8,
+    selected_profile: QualityProfile,
+    analysis: Option<MediaAnalysis>,
+    manifest: Option<MetadataManifest>,
+    is_analyzing: bool,
+
+    // Real-time Processing state
+    is_compressing: bool,
+    current_job_name: Option<String>,
+    live_progress: Option<EncodingProgress>,
+
+    // Settings & Capabilities
     allow_hardware: bool,
     include_gps: bool,
     evaluate_quality: bool,
-    preservation_level: PreservationLevel,
-
     capabilities: Option<SystemCapabilities>,
-    analysis: Option<MediaAnalysis>,
-    estimate: Option<CompressionEstimate>,
-    last_outcome: Option<CompressionOutcome>,
-    history: Vec<CompressionOutcome>,
+
+    // Complete reports & history
+    reports: Vec<CompressionOutcome>,
     status_message: String,
     error_message: Option<String>,
-    is_busy: bool,
 
     // Google Photos integrated session & hanging modal workflow
     oauth_client_id: String,
@@ -126,24 +129,22 @@ impl SmartCompressApp {
         Self {
             screen: Screen::Dashboard,
             theme_mode: ThemeMode::DarkGlass,
-            input_path: "tests/sample-videos/sample_1080p_sdr.mp4".to_string(),
-            output_path: "tests/sample-videos/gui_optimized.mp4".to_string(),
-            mode: CompressionMode::Auto,
-            profile: QualityProfile::Balanced,
-            manual_codec: CodecFamily::Hevc,
-            manual_crf: 24,
+            input_path: String::new(),
+            output_path: String::new(),
+            selected_profile: QualityProfile::Balanced,
+            analysis: None,
+            manifest: None,
+            is_analyzing: false,
+            is_compressing: false,
+            current_job_name: None,
+            live_progress: None,
             allow_hardware: true,
             include_gps: true,
             evaluate_quality: true,
-            preservation_level: PreservationLevel::Full,
             capabilities: None,
-            analysis: None,
-            estimate: None,
-            last_outcome: None,
-            history: Vec::new(),
-            status_message: "Detecting local media tools & encoders...".to_string(),
+            reports: Vec::new(),
+            status_message: "Pick a video to begin analysis.".to_string(),
             error_message: None,
-            is_busy: false,
             oauth_client_id: String::new(),
             oauth_auth_url: None,
             session: None,
@@ -161,156 +162,171 @@ impl SmartCompressApp {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WorkerEvent::Capabilities(Ok(caps)) => {
-                    self.status_message = format!(
-                        "Ready · {} encoder(s) available · FFmpeg: {} · ExifTool: {}",
-                        caps.encoders.len(),
-                        if caps.tools.ffmpeg { "OK" } else { "missing" },
-                        if caps.tools.exiftool { "OK" } else { "optional" }
-                    );
                     self.capabilities = Some(caps);
                 }
                 WorkerEvent::Capabilities(Err(e)) => {
                     self.error_message = Some(format!("Encoder detection failed: {e}"));
                 }
-                WorkerEvent::Analysis(Ok(a)) => {
-                    self.is_busy = false;
+                WorkerEvent::Analyzed(Ok((a, m))) => {
+                    self.is_analyzing = false;
                     self.error_message = None;
                     self.status_message = format!(
-                        "Analyzed {} ({}x{}, {:.2} fps, {})",
-                        a.file_name, a.video.width, a.video.height, a.video.frame_rate, a.video.codec_name
+                        "Ready: {} ({}×{}, {}, {})",
+                        a.file_name,
+                        a.video.width,
+                        a.video.height,
+                        format_duration(a.duration_seconds),
+                        a.video.codec_name
                     );
                     self.analysis = Some(a);
-                    self.screen = Screen::Details;
+                    self.manifest = Some(m);
                 }
-                WorkerEvent::Analysis(Err(e)) => {
-                    self.is_busy = false;
+                WorkerEvent::Analyzed(Err(e)) => {
+                    self.is_analyzing = false;
                     self.error_message = Some(e);
                 }
-                WorkerEvent::Estimate(Ok(est)) => {
-                    self.is_busy = false;
-                    self.error_message = None;
-                    self.status_message = format!(
-                        "Estimated savings: {:.1}% using {}",
-                        est.estimated_savings_percent, est.strategy.encoder_name
-                    );
-                    self.estimate = Some(est);
-                }
-                WorkerEvent::Estimate(Err(e)) => {
-                    self.is_busy = false;
-                    self.error_message = Some(e);
+                WorkerEvent::Progress(p) => {
+                    self.live_progress = Some(p);
                 }
                 WorkerEvent::Compressed(Ok(outcome)) => {
-                    self.is_busy = false;
+                    self.is_compressing = false;
+                    self.live_progress = None;
                     self.error_message = None;
                     self.status_message = format!(
-                        "Completed · Saved {:.1}% · Verification: {}",
-                        outcome.report.savings_percent,
-                        if outcome.report.passed { "PASSED" } else { "CHECK WARNINGS" }
+                        "Done! Saved {:.1}% — report added to Metadata Report & History.",
+                        outcome.report.savings_percent
                     );
-                    self.history.insert(0, outcome.clone());
-                    self.last_outcome = Some(outcome);
-                    self.screen = Screen::Comparison;
+                    self.reports.insert(0, outcome);
+                    self.screen = Screen::MetadataReport;
                 }
                 WorkerEvent::Compressed(Err(e)) => {
-                    self.is_busy = false;
+                    self.is_compressing = false;
+                    self.live_progress = None;
                     self.error_message = Some(e);
-                    self.status_message = "Compression failed — original source file untouched.".to_string();
+                    self.status_message = "Compression failed — original video untouched.".to_string();
                 }
                 WorkerEvent::SafeReplaceResult(Ok(state)) => {
-                    self.is_busy = false;
+                    self.is_compressing = false;
+                    self.live_progress = None;
                     self.error_message = None;
                     self.status_message = if state.ready_for_user_review() {
-                        "Compressed, uploaded, refreshed & playable! Review below — delete the original manually in Google Photos.".to_string()
+                        "Verified & playable! Review in Google Photos and delete the original manually if satisfied.".to_string()
                     } else {
-                        "Workflow paused — please check the failed step above. Original untouched.".to_string()
+                        "Workflow paused — original video untouched.".to_string()
                     };
                     if let Some(ref outcome) = state.outcome {
-                        self.history.insert(0, outcome.clone());
-                        self.last_outcome = Some(outcome.clone());
+                        self.reports.insert(0, outcome.clone());
                     }
                     self.safe_replace_state = Some(state);
                 }
                 WorkerEvent::SafeReplaceResult(Err(e)) => {
-                    self.is_busy = false;
+                    self.is_compressing = false;
+                    self.live_progress = None;
                     self.error_message = Some(e);
-                    self.status_message = "Process stopped — original video is completely untouched.".to_string();
+                    self.status_message = "Process stopped — original video untouched.".to_string();
                 }
             }
         }
     }
 
-    fn trigger_analyze(&mut self) {
-        let path = PathBuf::from(self.input_path.trim());
-        let tx = self.tx.clone();
-        self.is_busy = true;
+    fn pick_input_video(&mut self) {
+        let dialog = rfd::FileDialog::new()
+            .set_title("Choose a Video to Analyze & Compress")
+            .add_filter("Videos", &["mp4", "mov", "mkv", "webm", "m4v", "avi"]);
+        if let Some(path) = dialog.pick_file() {
+            self.set_input_and_analyze(path);
+        }
+    }
+
+    fn set_input_and_analyze(&mut self, path: PathBuf) {
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+        let default_out = path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(format!("optimized_{stem}.{ext}"));
+
+        self.input_path = path.display().to_string();
+        self.output_path = default_out.display().to_string();
+        self.analysis = None;
+        self.manifest = None;
+        self.is_analyzing = true;
         self.error_message = None;
-        self.status_message = "Analyzing video streams...".to_string();
+        self.status_message = "Analyzing video & extracting metadata...".to_string();
+
+        let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = analyze_video(&path).map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::Analysis(res));
+            let res = (|| -> Result<(MediaAnalysis, MetadataManifest), String> {
+                let a = analyze_video(&path).map_err(|e| e.to_string())?;
+                let m = extract_metadata(&path, PreservationLevel::Full).map_err(|e| e.to_string())?;
+                Ok((a, m))
+            })();
+            let _ = tx.send(WorkerEvent::Analyzed(res));
         });
     }
 
-    fn trigger_estimate(&mut self) {
-        let path = PathBuf::from(self.input_path.trim());
-        let mode = self.mode;
-        let profile = self.profile;
-        let hw = self.allow_hardware;
-        let manual = self.current_manual_options();
-        let tx = self.tx.clone();
-        self.is_busy = true;
-        self.error_message = None;
-        self.status_message = "Estimating compression strategy...".to_string();
-        thread::spawn(move || {
-            let res = estimate_compression(&path, mode, profile, hw, manual.as_ref())
-                .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::Estimate(res));
-        });
+    fn pick_output_location(&mut self) {
+        let current = PathBuf::from(&self.output_path);
+        let default_name = current
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("optimized_video.mp4");
+        let dialog = rfd::FileDialog::new()
+            .set_title("Choose Output Location (Never Overwrites Source)")
+            .set_file_name(default_name)
+            .add_filter("Video", &["mp4", "mov", "mkv"]);
+        if let Some(path) = dialog.save_file() {
+            self.output_path = path.display().to_string();
+        }
     }
 
     fn trigger_compress(&mut self) {
+        let input = PathBuf::from(self.input_path.trim());
+        let output = PathBuf::from(self.output_path.trim());
+        let name = input
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "video.mp4".to_string());
+
+        let total_secs = self.analysis.as_ref().map(|a| a.duration_seconds).unwrap_or(0.0);
         let req = CompressionRequest {
-            input_path: PathBuf::from(self.input_path.trim()),
-            output_path: PathBuf::from(self.output_path.trim()),
+            input_path: input,
+            output_path: output,
             work_dir: None,
-            mode: self.mode,
-            profile: self.profile,
-            preservation_level: self.preservation_level,
+            mode: CompressionMode::Auto,
+            profile: self.selected_profile,
+            preservation_level: PreservationLevel::Full,
             include_gps: self.include_gps,
             allow_hardware_acceleration: self.allow_hardware,
             evaluate_quality: self.evaluate_quality,
             quality_sample_seconds: Some(5.0),
-            manual: self.current_manual_options(),
+            manual: None,
         };
 
         let mgr = Arc::clone(&self.job_manager);
         let tx = self.tx.clone();
-        self.is_busy = true;
+        self.is_compressing = true;
+        self.current_job_name = Some(name);
+        self.live_progress = Some(EncodingProgress {
+            processed_seconds: 0.0,
+            total_seconds: total_secs,
+            percent: 0.0,
+            eta_seconds: None,
+            speed_x: None,
+        });
         self.error_message = None;
-        self.status_message = "Compressing & verifying output (source never overwritten)...".to_string();
+        self.status_message = "Compressing video — live progress shown in Processing.".to_string();
         self.screen = Screen::Processing;
+
         thread::spawn(move || {
-            let res = start_compression(&req, &mgr).map_err(|e| e.to_string());
+            let tx_prog = tx.clone();
+            let mut cb = move |p: EncodingProgress| {
+                let _ = tx_prog.send(WorkerEvent::Progress(p));
+            };
+            let res = start_compression_with_progress(&req, &mgr, Some(&mut cb))
+                .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::Compressed(res));
         });
-    }
-
-    fn current_manual_options(&self) -> Option<ManualOptions> {
-        if self.mode == CompressionMode::Manual {
-            Some(ManualOptions {
-                codec: self.manual_codec,
-                crf: Some(self.manual_crf),
-                target_bitrate_kbps: None,
-                preset: Some("medium".to_string()),
-                max_width: None,
-                max_height: None,
-                max_fps: None,
-                audio_bitrate_kbps: None,
-                allow_hardware_acceleration: self.allow_hardware,
-            })
-        } else {
-            None
-        }
     }
 
     fn draw_sidebar(&mut self, ctx: &egui::Context) {
@@ -320,25 +336,25 @@ impl SmartCompressApp {
             SIDEBAR_BG
         };
         egui::SidePanel::left("sidebar")
-            .exact_width(248.0)
+            .exact_width(236.0)
             .frame(egui::Frame::NONE.fill(bg).stroke(Stroke::new(1.0_f32, DIVIDER)).inner_margin(16))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, CornerRadius::same(11), ACCENT);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, CornerRadius::same(10), ACCENT);
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
                         "SC",
-                        semibold_font(14.0),
+                        semibold_font(13.5),
                         ACCENT_INK,
                     );
                     ui.vertical(|ui| {
                         ui.label(RichText::new("SmartCompress").font(display_font(16.0)).color(TEXT_PRIMARY));
                         ui.horizontal(|ui| {
-                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 3.2_f32, EMERALD);
-                            ui.label(RichText::new("Fluent Glass · Pure Rust").size(11.0).color(TEXT_SECONDARY));
+                            let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.5), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 3.0_f32, EMERALD);
+                            ui.label(RichText::new("Offline · Local").size(11.0).color(TEXT_SECONDARY));
                         });
                     });
                 });
@@ -347,48 +363,30 @@ impl SmartCompressApp {
                 ui.add(egui::Separator::default().spacing(4.0));
                 ui.add_space(10.0);
 
-                ui.label(RichText::new("WORKSPACE").size(10.0).color(TEXT_TERTIARY));
-                ui.add_space(3.0);
-                self.nav_button(ui, Screen::Dashboard, "Dashboard");
-                self.nav_button(ui, Screen::GooglePhotos, "Google Photos");
-                self.nav_button(ui, Screen::Details, "Video details");
-                self.nav_button(ui, Screen::Auto, "Smart Auto");
-                self.nav_button(ui, Screen::Manual, "Manual settings");
-
-                ui.add_space(12.0);
-                ui.label(RichText::new("RESULTS").size(10.0).color(TEXT_TERTIARY));
-                ui.add_space(3.0);
-                self.nav_button(ui, Screen::Processing, "Processing");
-                self.nav_button(ui, Screen::Comparison, "Comparison");
-                self.nav_button(ui, Screen::Metadata, "Metadata report");
-                self.nav_button(ui, Screen::History, "History");
-
-                ui.add_space(12.0);
-                ui.label(RichText::new("SYSTEM").size(10.0).color(TEXT_TERTIARY));
-                ui.add_space(3.0);
-                self.nav_button(ui, Screen::Settings, "Settings");
-
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    egui::Frame::NONE
-                        .fill(GLASS_TILE)
-                        .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(14)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("SmartCompress Core v0.1").font(semibold_font(12.0)).color(TEXT_PRIMARY));
-                                ui.label(RichText::new("InalSans · Bricolage · egui").size(11.0).color(TEXT_TERTIARY));
-                                ui.label(RichText::new("Originals never overwritten").size(11.0).color(EMERALD));
-                            });
-                        });
-                });
+                // Simplified sidebar — exactly as requested
+                self.nav_button(ui, Screen::Dashboard, "Dashboard", None);
+                self.nav_button(ui, Screen::GooglePhotos, "Google Photos", None);
+                self.nav_button(
+                    ui,
+                    Screen::Processing,
+                    "Processing",
+                    if self.is_compressing { Some("LIVE") } else { None },
+                );
+                self.nav_button(
+                    ui,
+                    Screen::MetadataReport,
+                    "Metadata Report",
+                    if !self.reports.is_empty() { Some("•") } else { None },
+                );
+                self.nav_button(ui, Screen::History, "History", None);
+                ui.add_space(10.0);
+                self.nav_button(ui, Screen::Settings, "Settings", None);
             });
     }
 
-    fn nav_button(&mut self, ui: &mut egui::Ui, target: Screen, label: &str) {
+    fn nav_button(&mut self, ui: &mut egui::Ui, target: Screen, label: &str, badge: Option<&str>) {
         let active = self.screen == target;
-        let desired = Vec2::new(ui.available_width(), 34.0);
+        let desired = Vec2::new(ui.available_width(), 36.0);
         let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
 
         let bg = if active {
@@ -400,9 +398,8 @@ impl SmartCompressApp {
         };
 
         if bg != Color32::TRANSPARENT {
-            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+            ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
             if active {
-                // Fluent / rustyfiles signature vertical accent selection pill
                 let pill = egui::Rect::from_center_size(
                     egui::pos2(rect.left() + 3.5, rect.center().y),
                     Vec2::new(3.2, 16.0),
@@ -420,214 +417,298 @@ impl SmartCompressApp {
             ink,
         );
 
+        if let Some(b) = badge {
+            ui.painter().text(
+                egui::pos2(rect.right() - 12.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                b,
+                semibold_font(10.5),
+                if b == "LIVE" { ACCENT } else { EMERALD },
+            );
+        }
+
         if resp.clicked() {
             self.screen = target;
         }
+        ui.add_space(2.0);
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("SMART QUALITY ENGINE · FLUENT GLASS").size(11.0).color(ACCENT));
-        ui.add_space(4.0);
         ui.label(RichText::new("Make your videos smaller.").font(display_font(32.0)).color(TEXT_PRIMARY));
-        ui.label(RichText::new("Keep the moments, recording dates, GPS, and HDR. Save the storage.").size(14.5).color(TEXT_SECONDARY));
-        ui.add_space(20.0);
+        ui.label(
+            RichText::new("Pick a video -> inspect metadata -> choose a version -> pick output -> compress.")
+                .size(14.0)
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(18.0);
 
+        // Step 1: File Picker Card
         glass_card(ui, |ui| {
-            ui.label(RichText::new("Input Video Path").font(semibold_font(13.5)).color(TEXT_PRIMARY));
-            ui.add_space(4.0);
-            ui.add(egui::TextEdit::singleline(&mut self.input_path).desired_width(f32::INFINITY).margin(Vec2::new(10.0, 8.0)));
-            ui.add_space(12.0);
-            ui.label(RichText::new("Output Video Path (never overwrites source)").font(semibold_font(13.5)).color(TEXT_PRIMARY));
-            ui.add_space(4.0);
-            ui.add(egui::TextEdit::singleline(&mut self.output_path).desired_width(f32::INFINITY).margin(Vec2::new(10.0, 8.0)));
-            ui.add_space(16.0);
-
+            ui.label(RichText::new("1. Choose Video").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.is_busy, fluent_primary_btn("Analyze Video")).clicked() {
-                    self.trigger_analyze();
+                if ui.add(fluent_primary_btn("File Picker")).clicked() {
+                    self.pick_input_video();
                 }
-                if ui.add_enabled(!self.is_busy, fluent_secondary_btn("Estimate Savings")).clicked() {
-                    self.trigger_estimate();
+                if ui.add(fluent_secondary_btn("Load Sample 1080p")).clicked() {
+                    let p = PathBuf::from("tests/sample-videos/sample_1080p_sdr.mp4");
+                    if p.exists() {
+                        self.set_input_and_analyze(p);
+                    }
                 }
-                if ui.add_enabled(!self.is_busy, fluent_primary_btn("Start Compression")).clicked() {
+                if self.is_analyzing {
+                    ui.spinner();
+                    ui.label(RichText::new("Analyzing...").color(ACCENT));
+                }
+            });
+            if !self.input_path.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("Selected: {}", self.input_path)).size(12.0).color(TEXT_TERTIARY));
+            }
+        });
+
+        // Step 2: Metadata details (auto-shown once analyzed)
+        if let Some(a) = &self.analysis {
+            ui.add_space(14.0);
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("2. Video & Metadata Details").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+                ui.add_space(8.0);
+                egui::Grid::new("dash_meta_grid")
+                    .spacing([28.0, 6.0])
+                    .show(ui, |ui| {
+                        kv_pair(ui, "File", &a.file_name);
+                        kv_pair(ui, "Original Size", &format!("{:.2} MB", a.file_size_bytes as f64 / 1_048_576.0));
+                        ui.end_row();
+                        kv_pair(ui, "Resolution", &format!("{} × {} ({:.2} fps)", a.video.width, a.video.height, a.video.frame_rate));
+                        kv_pair(ui, "Duration", &format_duration(a.duration_seconds));
+                        ui.end_row();
+                        kv_pair(ui, "Codec", &format!("{} · {:.2} Mbps", a.video.codec_name, a.overall_bitrate_bps as f64 / 1_000_000.0));
+                        kv_pair(ui, "HDR", if a.video.is_hdr { "Yes (10-bit HDR preserved)" } else { "No (SDR)" });
+                        ui.end_row();
+                        if let Some(m) = &self.manifest {
+                            kv_pair(
+                                ui,
+                                "Recording Date",
+                                m.timestamps.best_recording_timestamp().unwrap_or("Not present"),
+                            );
+                            let gps_text = m
+                                .gps
+                                .as_ref()
+                                .map(|g| format!("{:.4}, {:.4}", g.latitude, g.longitude))
+                                .unwrap_or_else(|| "Not present".to_string());
+                            kv_pair(ui, "GPS", &gps_text);
+                            ui.end_row();
+                        }
+                    });
+            });
+
+            // Step 3: Choose Compression Version
+            ui.add_space(14.0);
+            let orig_mb = a.file_size_bytes as f64 / 1_048_576.0;
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("3. Choose Version").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+                ui.add_space(8.0);
+                for (profile, title, desc, factor) in [
+                    (QualityProfile::MaxQuality, "Maximum Quality", "VMAF 97+ · Near-lossless detail", 0.68_f64),
+                    (QualityProfile::Balanced, "Balanced (Recommended)", "VMAF 95+ · Best quality & size", 0.50_f64),
+                    (QualityProfile::MaxSavings, "Maximum Savings", "Smallest file · AV1 preferred", 0.34_f64),
+                ] {
+                    let selected = self.selected_profile == profile;
+                    let fill = if selected { premul(96, 205, 255, 32) } else { GLASS_TILE };
+                    let stroke = if selected { Stroke::new(1.2_f32, ACCENT) } else { Stroke::new(1.0_f32, GLASS_BORDER) };
+                    let resp = egui::Frame::NONE
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.radio_value(
+                                    &mut self.selected_profile,
+                                    profile,
+                                    RichText::new(title).font(semibold_font(13.5)).color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "~{:.2} MB (save ~{:.0}%)",
+                                            orig_mb * factor,
+                                            (1.0 - factor) * 100.0
+                                        ))
+                                        .font(semibold_font(12.5))
+                                        .color(EMERALD),
+                                    );
+                                });
+                            });
+                            ui.label(RichText::new(format!("    {desc}")).size(11.5).color(TEXT_SECONDARY));
+                        })
+                        .response;
+                    if resp.interact(egui::Sense::click()).clicked() {
+                        self.selected_profile = profile;
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+
+            // Step 4: Output Location & Start
+            ui.add_space(14.0);
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("4. Output Location & Start").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.output_path).desired_width(480.0).margin(Vec2::new(10.0, 7.0)));
+                    if ui.add(fluent_secondary_btn("Choose Output...")).clicked() {
+                        self.pick_output_location();
+                    }
+                });
+                ui.add_space(12.0);
+                if ui.add_enabled(!self.is_compressing, fluent_primary_btn("Start Compression")).clicked() {
                     self.trigger_compress();
                 }
             });
-        });
-
-        ui.add_space(16.0);
-        if let Some(est) = &self.estimate {
-            glass_card(ui, |ui| {
-                ui.label(RichText::new("Estimated Strategy").font(semibold_font(15.0)).color(TEXT_PRIMARY));
-                ui.add_space(4.0);
-                ui.label(RichText::new(&est.strategy.reason).color(TEXT_SECONDARY));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Encoder: {}", est.strategy.encoder_name)).color(ACCENT));
-                    ui.label(RichText::new("·").color(TEXT_TERTIARY));
-                    ui.label(RichText::new(format!("Est. Savings: {:.1}%", est.estimated_savings_percent)).color(EMERALD));
-                    ui.label(RichText::new("·").color(TEXT_TERTIARY));
-                    ui.label(RichText::new(format!("Target VMAF: {:.0}+", est.target_vmaf)).color(TEXT_PRIMARY));
-                });
-            });
         }
-    }
-
-    fn draw_details(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Video Details").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.add_space(12.0);
-        if let Some(a) = &self.analysis {
-            glass_card(ui, |ui| {
-                kv_row(ui, "File", &a.file_name);
-                kv_row(ui, "Format", &a.format_name);
-                kv_row(ui, "Size", &format!("{:.2} MB", a.file_size_bytes as f64 / 1_048_576.0));
-                kv_row(ui, "Resolution", &format!("{} × {}", a.video.width, a.video.height));
-                kv_row(ui, "Frame Rate", &format!("{:.2} fps", a.video.frame_rate));
-                kv_row(ui, "Codec", &a.video.codec_name);
-                kv_row(ui, "Bitrate", &format!("{:.2} Mbps", a.overall_bitrate_bps as f64 / 1_000_000.0));
-                kv_row(ui, "HDR", if a.video.is_hdr { "Yes (10-bit/HDR)" } else { "No (SDR)" });
-                kv_row(ui, "Rotation", &format!("{}°", a.video.rotation));
-                kv_row(ui, "Audio Streams", &a.audio_streams.len().to_string());
-            });
-        } else {
-            glass_card(ui, |ui| {
-                ui.label(RichText::new("No video analyzed yet. Go to Dashboard and click Analyze Video.").color(TEXT_SECONDARY));
-            });
-        }
-    }
-
-    fn draw_auto(&mut self, ui: &mut egui::Ui) {
-        self.mode = CompressionMode::Auto;
-        ui.label(RichText::new("Smart Auto Mode").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.label(RichText::new("Quality-first profile selection with automatic metadata preservation.").color(TEXT_SECONDARY));
-        ui.add_space(14.0);
-
-        glass_card(ui, |ui| {
-            ui.radio_value(&mut self.profile, QualityProfile::MaxQuality, "Maximum Quality (VMAF 97+ target, conservative)");
-            ui.radio_value(&mut self.profile, QualityProfile::Balanced, "Balanced (VMAF 95+ target, recommended)");
-            ui.radio_value(&mut self.profile, QualityProfile::MaxSavings, "Maximum Savings (prefers AV1 where supported)");
-            ui.add_space(10.0);
-            ui.checkbox(&mut self.allow_hardware, "Use hardware acceleration when runtime-available");
-            ui.checkbox(&mut self.include_gps, "Preserve GPS location coordinates");
-            ui.checkbox(&mut self.evaluate_quality, "Evaluate visual quality (VMAF / SSIM fallback)");
-        });
-    }
-
-    fn draw_manual(&mut self, ui: &mut egui::Ui) {
-        self.mode = CompressionMode::Manual;
-        ui.label(RichText::new("Manual Encoding Controls").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.add_space(14.0);
-
-        glass_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Codec:").font(semibold_font(13.5)));
-                ui.radio_value(&mut self.manual_codec, CodecFamily::H264, "H.264");
-                ui.radio_value(&mut self.manual_codec, CodecFamily::Hevc, "HEVC (hvc1)");
-                ui.radio_value(&mut self.manual_codec, CodecFamily::Av1, "AV1");
-            });
-            ui.add_space(8.0);
-            ui.add(egui::Slider::new(&mut self.manual_crf, 14..=36).text("CRF Quality (lower = better quality)"));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Preservation:").font(semibold_font(13.5)));
-                ui.radio_value(&mut self.preservation_level, PreservationLevel::Full, "Full");
-                ui.radio_value(&mut self.preservation_level, PreservationLevel::Compatible, "Compatible");
-                ui.radio_value(&mut self.preservation_level, PreservationLevel::BestEffort, "Best effort");
-            });
-            ui.add_space(8.0);
-            ui.checkbox(&mut self.allow_hardware, "Allow hardware acceleration");
-        });
     }
 
     fn draw_processing(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Processing Pipeline").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.add_space(12.0);
-        glass_card(ui, |ui| {
-            if self.is_busy {
+        ui.label(RichText::new("Processing").font(display_font(28.0)).color(TEXT_PRIMARY));
+        ui.add_space(14.0);
+
+        if self.is_compressing {
+            let name = self.current_job_name.as_deref().unwrap_or("video");
+            glass_card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(&self.status_message).color(TEXT_PRIMARY));
+                    ui.label(RichText::new(format!("Compressing {name}")).font(semibold_font(16.0)).color(TEXT_PRIMARY));
                 });
-            } else {
-                ui.label(RichText::new(&self.status_message).color(EMERALD));
-            }
-        });
-    }
+                ui.add_space(12.0);
 
-    fn draw_comparison(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Before / After Comparison").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.add_space(12.0);
-        if let Some(out) = &self.last_outcome {
-            let r = &out.report;
-            glass_card(ui, |ui| {
-                kv_row(ui, "Original Size", &format!("{:.2} MB", r.source_size_bytes as f64 / 1_048_576.0));
-                kv_row(ui, "Compressed Size", &format!("{:.2} MB", r.output_size_bytes as f64 / 1_048_576.0));
-                kv_row(ui, "Saved", &format!("{:.1}%", r.savings_percent));
-                kv_row(ui, "Encoder", &out.strategy.encoder_name);
-                kv_row(ui, "Encoding Time", &format!("{} ms", r.encoding_time_ms));
-                if let Some(q) = &r.quality_metric {
-                    kv_row(ui, "Quality Score", &q.summary);
+                if let Some(p) = &self.live_progress {
+                    let frac = (p.percent / 100.0).clamp(0.0, 1.0) as f32;
+                    ui.add(egui::ProgressBar::new(frac).show_percentage().animate(true));
+                    ui.add_space(12.0);
+                    egui::Grid::new("live_progress_stats").spacing([30.0, 6.0]).show(ui, |ui| {
+                        kv_pair(ui, "Progress", &format!("{:.1}%", p.percent));
+                        kv_pair(
+                            ui,
+                            "ETA",
+                            &p.eta_seconds.map(format_duration).unwrap_or_else(|| "Calculating...".to_string()),
+                        );
+                        ui.end_row();
+                        kv_pair(ui, "Completed", &format_duration(p.processed_seconds));
+                        kv_pair(ui, "Total Duration", &format_duration(p.total_seconds));
+                        ui.end_row();
+                        if let Some(sp) = p.speed_x {
+                            kv_pair(ui, "Speed", &format!("{sp:.2}×"));
+                            ui.end_row();
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new("Preparing encoder & restoring metadata...").color(TEXT_SECONDARY));
                 }
-                kv_row(ui, "Metadata Verified", if r.passed { "PASSED" } else { "FAILED / CHECK WARNINGS" });
-                kv_row(ui, "Manifest Sidecar", &out.metadata_manifest_path);
-                kv_row(ui, "Verification Report", &out.verification_report_path);
             });
         } else {
             glass_card(ui, |ui| {
-                ui.label(RichText::new("Run a compression job from Dashboard to inspect before/after results.").color(TEXT_SECONDARY));
+                ui.label(RichText::new("No active compression job.").font(semibold_font(14.5)).color(TEXT_PRIMARY));
+                ui.label(RichText::new("Pick a video on the Dashboard and click Start Compression — live progress, ETA, and duration appear here.").color(TEXT_SECONDARY));
             });
         }
     }
 
-    fn draw_metadata(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Metadata Verification Report").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.add_space(12.0);
-        if let Some(out) = &self.last_outcome {
-            glass_card(ui, |ui| {
-                egui::Grid::new("metadata_checks")
-                    .striped(true)
-                    .spacing([18.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("FIELD").font(semibold_font(12.0)).color(TEXT_TERTIARY));
-                        ui.label(RichText::new("ORIGINAL").font(semibold_font(12.0)).color(TEXT_TERTIARY));
-                        ui.label(RichText::new("OUTPUT").font(semibold_font(12.0)).color(TEXT_TERTIARY));
-                        ui.label(RichText::new("STATUS").font(semibold_font(12.0)).color(TEXT_TERTIARY));
-                        ui.end_row();
+    fn draw_metadata_report(&self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Metadata Report").font(display_font(28.0)).color(TEXT_PRIMARY));
+        ui.label(RichText::new("Complete comparison & metadata verification for every compressed video.").color(TEXT_SECONDARY));
+        ui.add_space(14.0);
 
-                        for c in &out.report.checks {
+        if self.reports.is_empty() {
+            glass_card(ui, |ui| {
+                ui.label(RichText::new("No reports yet. Compress a video to see full before/after metadata comparisons here.").color(TEXT_SECONDARY));
+            });
+            return;
+        }
+
+        for out in &self.reports {
+            let r = &out.report;
+            glass_card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&r.output_file).font(semibold_font(15.0)).color(TEXT_PRIMARY));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (label, color) = if r.passed { ("PASSED", EMERALD) } else { ("CHECK WARNINGS", AMBER) };
+                        ui.label(RichText::new(label).font(semibold_font(12.0)).color(color));
+                    });
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{:.2} MB  ->  {:.2} MB  (saved {:.1}%)  ·  Encoder: {}  ·  Time: {:.1}s",
+                        r.source_size_bytes as f64 / 1_048_576.0,
+                        r.output_size_bytes as f64 / 1_048_576.0,
+                        r.savings_percent,
+                        out.strategy.encoder_name,
+                        r.encoding_time_ms as f64 / 1000.0
+                    ))
+                    .size(12.5)
+                    .color(ACCENT),
+                );
+                if let Some(q) = &r.quality_metric {
+                    ui.label(RichText::new(format!("Quality: {}", q.summary)).size(12.0).color(EMERALD));
+                }
+                ui.add_space(10.0);
+
+                egui::Grid::new(format!("meta_grid_{}", r.job_id))
+                    .striped(true)
+                    .spacing([20.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("FIELD").font(semibold_font(11.5)).color(TEXT_TERTIARY));
+                        ui.label(RichText::new("ORIGINAL").font(semibold_font(11.5)).color(TEXT_TERTIARY));
+                        ui.label(RichText::new("OUTPUT").font(semibold_font(11.5)).color(TEXT_TERTIARY));
+                        ui.label(RichText::new("STATUS").font(semibold_font(11.5)).color(TEXT_TERTIARY));
+                        ui.end_row();
+                        for c in &r.checks {
                             let color = match c.status {
                                 CheckStatus::Preserved => EMERALD,
                                 CheckStatus::Warning | CheckStatus::Modified => AMBER,
                                 CheckStatus::Missing | CheckStatus::Failed => DANGER,
                             };
-                            ui.label(RichText::new(&c.field).font(semibold_font(13.0)).color(TEXT_PRIMARY));
+                            ui.label(RichText::new(&c.field).font(semibold_font(12.5)).color(TEXT_PRIMARY));
                             ui.label(c.expected.as_deref().unwrap_or("—"));
                             ui.label(c.actual.as_deref().unwrap_or("—"));
-                            ui.label(RichText::new(format!("{:?}", c.status)).color(color).font(semibold_font(12.5)));
+                            ui.label(RichText::new(format!("{:?}", c.status)).font(semibold_font(12.0)).color(color));
                             ui.end_row();
                         }
                     });
             });
-        } else {
-            glass_card(ui, |ui| {
-                ui.label(RichText::new("No verification report yet. Compress a video to populate.").color(TEXT_SECONDARY));
-            });
+            ui.add_space(12.0);
         }
     }
 
     fn draw_history(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Compression History").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.add_space(12.0);
-        if self.history.is_empty() {
+        ui.label(RichText::new("History").font(display_font(28.0)).color(TEXT_PRIMARY));
+        ui.add_space(14.0);
+        if self.reports.is_empty() {
             glass_card(ui, |ui| {
-                ui.label(RichText::new("No jobs completed in this session yet.").color(TEXT_SECONDARY));
+                ui.label(RichText::new("No completed jobs in this session yet.").color(TEXT_SECONDARY));
             });
         } else {
-            for item in &self.history {
+            for item in &self.reports {
                 glass_card(ui, |ui| {
-                    kv_row(ui, "Job", &item.job_id);
-                    kv_row(ui, "Output", &item.output_video_path);
-                    kv_row(ui, "Saved", &format!("{:.1}%", item.report.savings_percent));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&item.output_video_path).font(semibold_font(14.0)).color(TEXT_PRIMARY));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("Saved {:.1}%", item.report.savings_percent))
+                                    .font(semibold_font(12.5))
+                                    .color(EMERALD),
+                            );
+                        });
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  ·  {}  ·  Manifest: {}",
+                            item.job_id, item.strategy.encoder_name, item.metadata_manifest_path
+                        ))
+                        .size(11.5)
+                        .color(TEXT_TERTIARY),
+                    );
                 });
                 ui.add_space(8.0);
             }
@@ -635,13 +716,14 @@ impl SmartCompressApp {
     }
 
     fn draw_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Settings & Appearance").font(display_font(28.0)).color(TEXT_PRIMARY));
-        ui.add_space(12.0);
+        ui.label(RichText::new("Settings").font(display_font(28.0)).color(TEXT_PRIMARY));
+        ui.add_space(14.0);
+
         glass_card(ui, |ui| {
-            ui.label(RichText::new("Theme (rustyfiles palette)").font(semibold_font(14.0)).color(TEXT_PRIMARY));
+            ui.label(RichText::new("Appearance (rustyfiles glass)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.radio_value(&mut self.theme_mode, ThemeMode::DarkGlass, "Dark Glass (Fluent Mica)").changed() {
+                if ui.radio_value(&mut self.theme_mode, ThemeMode::DarkGlass, "Transparent Dark Glass").changed() {
                     apply_fluent_glass_theme(ctx, self.theme_mode);
                 }
                 if ui.radio_value(&mut self.theme_mode, ThemeMode::OledBlack, "OLED Pure Black").changed() {
@@ -649,84 +731,76 @@ impl SmartCompressApp {
                 }
             });
             ui.add_space(10.0);
-            ui.checkbox(&mut self.allow_hardware, "Enable runtime hardware encoder probing");
-            ui.checkbox(&mut self.include_gps, "Preserve GPS coordinates by default");
-            ui.checkbox(&mut self.evaluate_quality, "Run perceptual quality check after encoding");
-            ui.add_space(10.0);
+            ui.checkbox(&mut self.allow_hardware, "Use hardware acceleration when available");
+            ui.checkbox(&mut self.include_gps, "Preserve GPS location coordinates");
+            ui.checkbox(&mut self.evaluate_quality, "Run quality score check (VMAF / SSIM fallback)");
+        });
+
+        ui.add_space(14.0);
+
+        glass_card(ui, |ui| {
+            ui.label(RichText::new("Privacy & Security").font(semibold_font(15.0)).color(EMERALD));
+            ui.add_space(6.0);
+            ui.label(RichText::new("• 100% local & offline video processing — no mandatory cloud uploads.").color(TEXT_SECONDARY));
+            ui.label(RichText::new("• Zero passwords stored, read, or transmitted by SmartCompress.").color(TEXT_SECONDARY));
+            ui.label(RichText::new("• Google Photos sign-in uses an isolated embedded browser profile stored only on your device.").color(TEXT_SECONDARY));
+            ui.label(RichText::new("• Original video files are NEVER overwritten or automatically deleted.").color(TEXT_SECONDARY));
+        });
+
+        ui.add_space(14.0);
+
+        glass_card(ui, |ui| {
+            ui.label(RichText::new("GitHub & Source Code").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+            ui.add_space(6.0);
+            ui.label(RichText::new(GITHUB_REPO_URL).color(ACCENT));
+            ui.add_space(8.0);
+            if ui.add(fluent_secondary_btn("Open GitHub Repo")).clicked() {
+                let _ = open_in_system_browser(GITHUB_REPO_URL);
+            }
             if let Some(caps) = &self.capabilities {
+                ui.add_space(10.0);
                 ui.separator();
-                ui.label(RichText::new(format!("Platform: {} ({})", caps.platform, caps.arch)).color(TEXT_TERTIARY));
                 ui.label(
                     RichText::new(format!(
-                        "Usable encoders: {}",
+                        "System: {} ({}) · Encoders: {}",
+                        caps.platform,
+                        caps.arch,
                         caps.encoders.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")
                     ))
-                    .color(TEXT_PRIMARY),
+                    .size(11.5)
+                    .color(TEXT_TERTIARY),
                 );
             }
         });
     }
 
     fn draw_google_photos(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("GOOGLE PHOTOS · BROWSER SESSION & HANGING ASSISTANT").size(11.0).color(ACCENT));
-        ui.add_space(4.0);
         ui.label(RichText::new("Google Photos").font(display_font(28.0)).color(TEXT_PRIMARY));
         ui.label(
-            RichText::new("Open Google Photos in a real browser session (BitChord-style), then click any video to pop up quality estimates, compress, upload, verify playback, and review before deleting manually.")
+            RichText::new("Opens in SmartCompress's isolated browser session (stays logged in like BitChord). Opening a video pops up the quality & approval modal.")
                 .color(TEXT_SECONDARY),
         );
         ui.add_space(14.0);
 
-        // Privacy banner
-        egui::Frame::NONE
-            .fill(premul(108, 203, 95, 22))
-            .stroke(Stroke::new(1.0_f32, premul(108, 203, 95, 95)))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(12)
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Zero passwords stored · Browser session talks directly to Google (2FA/passkeys work) · Local-only compression · System NEVER deletes your original video.")
-                        .size(12.0)
-                        .color(EMERALD),
-                );
-            });
-        ui.add_space(14.0);
-
-        // BitChord-style browser session bar
         glass_card(ui, |ui| {
-            ui.label(RichText::new("Google Photos Browser Session (BitChord Pattern)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Signs in directly on accounts.google.com and lands on photos.google.com — your password never touches SmartCompress.")
-                    .size(12.0)
-                    .color(TEXT_SECONDARY),
-            );
-            ui.add_space(10.0);
+            ui.label(RichText::new("Isolated Browser Session").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.add(fluent_primary_btn("Sign In & Open Google Photos")).clicked() {
                     match open_embedded_google_photos("login") {
                         Ok(mode) => {
                             self.error_message = None;
                             self.status_message = if mode == "embedded" {
-                                "Opened Google Photos inside SmartCompress embedded browser window (2FA & passkeys supported).".to_string()
+                                "Opened Google Photos inside SmartCompress isolated browser.".to_string()
                             } else {
-                                "Opened Google Photos sign-in in system browser (build smartcompress-browser for embedded view).".to_string()
+                                "Opened Google Photos in system browser (build smartcompress-browser for embedded view).".to_string()
                             };
                         }
-                        Err(e) => self.error_message = Some(format!("Could not open embedded browser: {e}")),
+                        Err(e) => self.error_message = Some(format!("Could not open browser: {e}")),
                     }
                 }
                 if ui.add(fluent_secondary_btn("Open Library")).clicked() {
-                    match open_embedded_google_photos("library") {
-                        Ok(mode) => {
-                            self.status_message = if mode == "embedded" {
-                                "Opened photos.google.com inside SmartCompress embedded browser window.".to_string()
-                            } else {
-                                "Opened photos.google.com in system browser.".to_string()
-                            };
-                        }
-                        Err(e) => self.error_message = Some(format!("Could not open embedded browser: {e}")),
-                    }
+                    let _ = open_embedded_google_photos("library");
                 }
                 if ui.add(fluent_secondary_btn("Clear Session")).clicked() {
                     let _ = open_embedded_google_photos("clear");
@@ -734,32 +808,24 @@ impl SmartCompressApp {
                         s.wipe();
                     }
                     self.oauth_auth_url = None;
-                    self.status_message = "Isolated browser session & in-memory token wiped cleanly.".to_string();
+                    self.status_message = "Isolated browser session wiped.".to_string();
                 }
             });
 
-            ui.add_space(10.0);
-            ui.collapsing("Optional: OAuth 2.0 PKCE Picker Link (for API token mode)", |ui| {
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.oauth_client_id)
-                        .hint_text("xxxx.apps.googleusercontent.com")
-                        .desired_width(f32::INFINITY)
-                        .margin(Vec2::new(10.0, 7.0)),
-                );
+            ui.add_space(8.0);
+            ui.collapsing("Optional: OAuth 2.0 PKCE Link", |ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.oauth_client_id).hint_text("xxxx.apps.googleusercontent.com").desired_width(f32::INFINITY));
                 ui.add_space(6.0);
                 if ui.add(fluent_secondary_btn("Generate PKCE Link")).clicked() {
                     match OAuthPkceConfig::for_desktop(self.oauth_client_id.clone(), 53123) {
                         Ok(cfg) => {
                             let pkce = PkceChallenge::generate();
                             self.oauth_auth_url = Some(pkce.build_auth_url(&cfg));
-                            self.error_message = None;
                         }
                         Err(e) => self.error_message = Some(e.to_string()),
                     }
                 }
                 if let Some(url) = &self.oauth_auth_url {
-                    ui.add_space(6.0);
                     ui.add(egui::TextEdit::singleline(&mut url.clone()).desired_width(f32::INFINITY));
                 }
             });
@@ -767,165 +833,79 @@ impl SmartCompressApp {
 
         ui.add_space(14.0);
 
-        // Library videos list (clicking any video opens the hanging popup with quality tiers + integrated safe steps!)
         glass_card(ui, |ui| {
-            ui.label(RichText::new("Google Photos Videos (Click any video to open the popup)").font(semibold_font(15.0)).color(TEXT_PRIMARY));
+            ui.label(RichText::new("Synced / Takeout Videos").font(semibold_font(15.0)).color(TEXT_PRIMARY));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.photos_folder).desired_width(420.0).margin(Vec2::new(10.0, 7.0)));
-                if ui.add(fluent_secondary_btn("Refresh Library")).clicked() {
-                    match scan_local_folder(&PathBuf::from(self.photos_folder.trim())) {
-                        Ok(items) => {
-                            self.status_message = format!("Refreshed — {} item(s) available.", items.len());
-                            self.photos_items = items;
-                            self.error_message = None;
-                        }
-                        Err(e) => self.error_message = Some(e.to_string()),
+                if ui.add(fluent_secondary_btn("Refresh")).clicked() {
+                    if let Ok(items) = scan_local_folder(&PathBuf::from(self.photos_folder.trim())) {
+                        self.photos_items = items;
                     }
                 }
             });
-            ui.add_space(12.0);
+            ui.add_space(10.0);
 
-            if self.photos_items.is_empty() {
-                ui.label(RichText::new("No photos or videos found in this folder.").color(TEXT_SECONDARY));
-            } else {
-                let mut clicked_item: Option<GooglePhotosItem> = None;
-                for item in &self.photos_items {
-                    egui::Frame::NONE
-                        .fill(GLASS_TILE)
-                        .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(12)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let badge = match item.kind {
-                                    MediaKind::Video => "VIDEO",
-                                    MediaKind::Photo => "PHOTO",
-                                };
-                                ui.label(RichText::new(badge).font(semibold_font(10.5)).color(ACCENT));
-                                ui.label(RichText::new(&item.filename).font(semibold_font(13.5)).color(TEXT_PRIMARY));
-                                ui.label(RichText::new(format!("{:.2} MB", item.size_bytes as f64 / 1_048_576.0)).color(TEXT_TERTIARY));
-                                if item.is_hdr {
-                                    ui.label(RichText::new("HDR").font(semibold_font(10.5)).color(AMBER));
+            let mut clicked: Option<GooglePhotosItem> = None;
+            for item in &self.photos_items {
+                egui::Frame::NONE
+                    .fill(GLASS_TILE)
+                    .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if item.kind == MediaKind::Video { "VIDEO" } else { "PHOTO" }).font(semibold_font(10.5)).color(ACCENT));
+                            ui.label(RichText::new(&item.filename).font(semibold_font(13.5)).color(TEXT_PRIMARY));
+                            ui.label(RichText::new(format!("{:.2} MB", item.size_bytes as f64 / 1_048_576.0)).color(TEXT_TERTIARY));
+                            if item.is_hdr {
+                                ui.label(RichText::new("HDR").font(semibold_font(10.5)).color(AMBER));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(fluent_primary_btn("Open Video")).clicked() {
+                                    clicked = Some(item.clone());
                                 }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(fluent_primary_btn("Open Video")).clicked() {
-                                        clicked_item = Some(item.clone());
-                                    }
-                                });
                             });
                         });
-                    ui.add_space(8.0);
-                }
-
-                if let Some(item) = clicked_item {
-                    self.safe_replace_state = None;
-                    self.pending_approval = Some(ApprovalPopupData::build_for_item(
-                        item,
-                        self.profile,
-                        self.allow_hardware,
-                    ));
-                }
+                    });
+                ui.add_space(6.0);
+            }
+            if let Some(item) = clicked {
+                self.safe_replace_state = None;
+                self.pending_approval = Some(ApprovalPopupData::build_for_item(
+                    item,
+                    self.selected_profile,
+                    self.allow_hardware,
+                ));
             }
         });
 
-        // Show integrated progress checklist directly inside Google Photos once started
         if let Some(state) = &mut self.safe_replace_state {
             ui.add_space(14.0);
             glass_card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Google Photos Safe Process — {}", state.item_name)).font(semibold_font(15.0)).color(TEXT_PRIMARY));
-                    if self.is_busy {
-                        ui.spinner();
-                    }
-                });
-                ui.add_space(10.0);
-                gate_row(ui, "1. Download / Stage Video Locally", state.download_status, None);
-                gate_row(ui, "2. Compress (Selected Quality · Keep Date, GPS, HDR)", state.compress_status, None);
-                gate_row(ui, "3. Upload / Stage Compressed Video to Google Photos", state.upload_status, state.upload_note.as_deref());
+                ui.label(RichText::new(format!("Safe Process — {}", state.item_name)).font(semibold_font(15.0)).color(TEXT_PRIMARY));
+                ui.add_space(8.0);
+                gate_row(ui, "1. Download / Stage Locally", state.download_status, None);
+                gate_row(ui, "2. Compress (Keep Date, GPS, HDR)", state.compress_status, None);
+                gate_row(ui, "3. Upload / Stage for Google Photos", state.upload_status, state.upload_note.as_deref());
                 gate_row(
                     ui,
-                    "4. Refresh & Verify Compressed Video Exists & Plays Cleanly",
+                    "4. Refresh & Verify Playable",
                     state.refresh_verify_status,
                     state.metadata_summary.as_deref().or(state.playback_note.as_deref()),
                 );
-                if let Some(ref pnote) = state.playback_note {
-                    if state.metadata_summary.is_some() {
-                        ui.label(RichText::new(format!("    {pnote}")).size(11.5).color(EMERALD));
-                    }
-                }
-
                 if state.ready_for_user_review() {
-                    ui.add_space(12.0);
-                    egui::Frame::NONE
-                        .fill(premul(108, 203, 95, 22))
-                        .stroke(Stroke::new(1.0_f32, premul(108, 203, 95, 110)))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(12)
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("Ready for your review! Please open Google Photos to verify your compressed video, then delete the original manually if you are happy. SmartCompress NEVER deletes your original.")
-                                    .size(12.0)
-                                    .color(EMERALD),
-                            );
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui.add(fluent_primary_btn("Open Google Photos to Review & Delete")).clicked() {
-                                    let _ = open_embedded_google_photos("library");
-                                }
-                                if ui.add(fluent_secondary_btn("Done (Keep Original)")).clicked() {
-                                    state.user_reviewed = true;
-                                    state.cleanup_staging();
-                                    self.status_message = "Reviewed — original video untouched, staging cleaned up.".to_string();
-                                }
-                            });
-                        });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Ready for your review! Delete the original manually in Google Photos if satisfied — SmartCompress never deletes originals.").color(EMERALD));
                 }
             });
         }
     }
 
-    fn trigger_google_photos_workflow(&mut self, src: PathBuf, profile: QualityProfile) {
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "video.mp4".to_string());
-        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
-        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
-        let out = src
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join(format!("optimized_{stem}.{ext}"));
-
-        let hw = self.allow_hardware;
-        let eval_q = self.evaluate_quality;
-        let tx = self.tx.clone();
-
-        self.is_busy = true;
-        self.error_message = None;
-        self.status_message = "Running: Download -> Compress -> Upload -> Refresh & Verify Playable (original untouched)...".to_string();
-        self.safe_replace_state = Some(SafeReplaceState::new(name.clone(), src.clone(), profile));
-
-        thread::spawn(move || {
-            let mut state = SafeReplaceState::new(name, src, profile);
-            let work_dir = out.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
-            let result = (|| -> Result<SafeReplaceState, google_photos::SafetyError> {
-                state.step_download_or_stage(&work_dir)?;
-                state.step_compress(&out, hw, eval_q)?;
-                state.step_upload_or_stage()?;
-                state.step_refresh_and_verify_playable()?;
-                Ok(state)
-            })();
-            let _ = tx.send(WorkerEvent::SafeReplaceResult(result.map_err(|e| e.to_string())));
-        });
-    }
-
-    /// Floating / hanging popup shown automatically when the user opens a video in Google Photos.
     fn draw_approval_modal(&mut self, ctx: &egui::Context) {
         let Some(mut popup) = self.pending_approval.take() else {
             return;
         };
-
         let mut close_modal = false;
         let mut start_workflow = false;
 
@@ -933,42 +913,28 @@ impl SmartCompressApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .fixed_size([560.0, 460.0])
+            .fixed_size([540.0, 430.0])
             .frame(
                 egui::Frame::NONE
                     .fill(GLASS_TILE_STRONG)
                     .stroke(Stroke::new(1.2_f32, ACCENT))
                     .corner_radius(CornerRadius::same(14))
-                    .inner_margin(22),
+                    .inner_margin(20),
             )
             .show(ctx, |ui| {
                 ui.label(RichText::new(&popup.item.filename).font(display_font(20.0)).color(TEXT_PRIMARY));
                 ui.add_space(6.0);
-                let orig_mb = popup.item.size_bytes as f64 / 1_048_576.0;
-                kv_row(ui, "Present Quality (Original)", &format!("{orig_mb:.2} MB"));
+                kv_pair(ui, "Original", &format!("{:.2} MB", popup.item.size_bytes as f64 / 1_048_576.0));
                 if let (Some(w), Some(h)) = (popup.item.width, popup.item.height) {
-                    kv_row(ui, "Resolution", &format!("{w} × {h}"));
+                    kv_pair(ui, "Resolution", &format!("{w} × {h}"));
                 }
-                if let Some(ref c) = popup.item.codec {
-                    kv_row(ui, "Codec", c);
-                }
-                if let Some(ref dt) = popup.item.creation_time {
-                    kv_row(ui, "Recording Date", dt);
-                }
-                if popup.item.is_hdr {
-                    kv_row(ui, "HDR", "Yes — 10-bit color profile preserved");
-                }
+                ui.add_space(8.0);
 
-                ui.add_space(10.0);
-                ui.label(RichText::new("Select Quality & Estimated Size:").font(semibold_font(13.5)).color(ACCENT));
-                ui.add_space(6.0);
-
-                // Selectable quality tiers (present quality vs lower quality estimates)
                 let tiers = popup.tier_estimates.clone();
                 let mut picked = popup.selected_profile;
                 for tier in tiers {
                     let selected = picked == tier.profile;
-                    let fill = if selected { premul(96, 205, 255, 30) } else { GLASS_TILE };
+                    let fill = if selected { premul(96, 205, 255, 32) } else { GLASS_TILE };
                     let stroke = if selected { Stroke::new(1.2_f32, ACCENT) } else { Stroke::new(1.0_f32, GLASS_BORDER) };
                     let resp = egui::Frame::NONE
                         .fill(fill)
@@ -980,50 +946,62 @@ impl SmartCompressApp {
                                 ui.radio_value(&mut picked, tier.profile, RichText::new(&tier.label).font(semibold_font(13.0)).color(TEXT_PRIMARY));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{:.2} MB (save ~{:.0}%)",
-                                            tier.estimated_bytes as f64 / 1_048_576.0,
-                                            tier.savings_percent
-                                        ))
-                                        .font(semibold_font(12.5))
-                                        .color(EMERALD),
+                                        RichText::new(format!("~{:.2} MB (save ~{:.0}%)", tier.estimated_bytes as f64 / 1_048_576.0, tier.savings_percent))
+                                            .font(semibold_font(12.5))
+                                            .color(EMERALD),
                                     );
                                 });
                             });
-                            ui.label(RichText::new(format!("    {} · Encoder: {}", tier.description, tier.encoder)).size(11.5).color(TEXT_SECONDARY));
+                            ui.label(RichText::new(format!("    {}", tier.description)).size(11.5).color(TEXT_SECONDARY));
                         })
                         .response;
                     if resp.interact(egui::Sense::click()).clicked() {
                         picked = tier.profile;
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(5.0);
                 }
                 if picked != popup.selected_profile {
                     popup.select_profile(picked);
                 }
-
-                ui.add_space(6.0);
-                ui.label(RichText::new(&popup.security_note).size(11.0).color(EMERALD));
-                ui.add_space(12.0);
-
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(fluent_primary_btn("Start Compress & Safe Upload")).clicked() {
+                    if ui.add(fluent_primary_btn("Approve & Start")).clicked() {
                         popup.user_approved = true;
                         start_workflow = true;
                         close_modal = true;
                     }
-                    if ui.add(fluent_secondary_btn("Cancel / Keep Original")).clicked() {
+                    if ui.add(fluent_secondary_btn("Cancel")).clicked() {
                         close_modal = true;
                     }
                 });
             });
 
         if start_workflow && popup.ensure_approved().is_ok() {
-            if let Some(src_path) = popup.item.local_path {
+            if let Some(src) = popup.item.local_path {
                 if popup.item.kind == MediaKind::Video {
-                    self.trigger_google_photos_workflow(src_path, popup.selected_profile);
-                } else {
-                    self.status_message = format!("Approved photo {} — ready for lossless-metadata export.", popup.item.filename);
+                    self.selected_profile = popup.selected_profile;
+                    let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "video.mp4".into());
+                    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+                    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+                    let out = src.parent().unwrap_or_else(|| std::path::Path::new(".")).join(format!("optimized_{stem}.{ext}"));
+                    let profile = popup.selected_profile;
+                    let hw = self.allow_hardware;
+                    let eval_q = self.evaluate_quality;
+                    let tx = self.tx.clone();
+                    self.is_compressing = true;
+                    self.safe_replace_state = Some(SafeReplaceState::new(name.clone(), src.clone(), profile));
+                    thread::spawn(move || {
+                        let mut state = SafeReplaceState::new(name, src, profile);
+                        let work_dir = out.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+                        let res = (|| -> Result<SafeReplaceState, google_photos::SafetyError> {
+                            state.step_download_or_stage(&work_dir)?;
+                            state.step_compress(&out, hw, eval_q)?;
+                            state.step_upload_or_stage()?;
+                            state.step_refresh_and_verify_playable()?;
+                            Ok(state)
+                        })();
+                        let _ = tx.send(WorkerEvent::SafeReplaceResult(res.map_err(|e| e.to_string())));
+                    });
                 }
             }
         } else if !close_modal {
@@ -1032,45 +1010,20 @@ impl SmartCompressApp {
     }
 }
 
-fn gate_row(ui: &mut egui::Ui, label: &str, status: GateStatus, note: Option<&str>) {
-    let (badge, color) = match status {
-        GateStatus::Pending => ("PENDING", TEXT_TERTIARY),
-        GateStatus::InProgress => ("RUNNING", ACCENT),
-        GateStatus::Passed => ("PASSED", EMERALD),
-        GateStatus::Failed => ("FAILED", DANGER),
-    };
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(badge).font(semibold_font(11.0)).color(color));
-        ui.label(RichText::new(label).color(TEXT_PRIMARY));
-    });
-    if let Some(n) = note {
-        ui.label(RichText::new(format!("    {n}")).size(11.5).color(TEXT_SECONDARY));
-    }
-    ui.add_space(5.0);
-}
-
 impl eframe::App for SmartCompressApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
-        if self.is_busy || self.capabilities.is_none() {
+        if self.is_analyzing || self.is_compressing || self.capabilities.is_none() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
-        // Paint subtle Mica ambient sky-cyan glow behind the translucent panels
-        let screen_rect = ctx.screen_rect();
+        // Ambient rustyfiles-style Mica glass glow behind translucent panels
+        let r = ctx.screen_rect();
         if self.theme_mode == ThemeMode::DarkGlass {
-            let bg_painter = ctx.layer_painter(egui::LayerId::background());
-            bg_painter.rect_filled(screen_rect, CornerRadius::ZERO, WINDOW_BG);
-            bg_painter.circle_filled(
-                egui::pos2(screen_rect.right() - 120.0, 40.0),
-                320.0,
-                Color32::from_rgba_unmultiplied(96, 205, 255, 22),
-            );
-            bg_painter.circle_filled(
-                egui::pos2(120.0, screen_rect.bottom() - 40.0),
-                280.0,
-                Color32::from_rgba_unmultiplied(108, 203, 95, 14),
-            );
+            let bg = ctx.layer_painter(egui::LayerId::background());
+            bg.rect_filled(r, CornerRadius::ZERO, WINDOW_BG);
+            bg.circle_filled(egui::pos2(r.right() - 100.0, 40.0), 340.0, premul(96, 205, 255, 28));
+            bg.circle_filled(egui::pos2(160.0, r.bottom() - 40.0), 300.0, premul(108, 203, 95, 18));
         }
 
         self.draw_sidebar(ctx);
@@ -1082,7 +1035,7 @@ impl eframe::App for SmartCompressApp {
         };
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(content_bg).inner_margin(30))
+            .frame(egui::Frame::NONE.fill(content_bg).inner_margin(28))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if let Some(err) = &self.error_message {
@@ -1100,17 +1053,13 @@ impl eframe::App for SmartCompressApp {
                     match self.screen {
                         Screen::Dashboard => self.draw_dashboard(ui),
                         Screen::GooglePhotos => self.draw_google_photos(ui),
-                        Screen::Details => self.draw_details(ui),
-                        Screen::Auto => self.draw_auto(ui),
-                        Screen::Manual => self.draw_manual(ui),
                         Screen::Processing => self.draw_processing(ui),
-                        Screen::Comparison => self.draw_comparison(ui),
-                        Screen::Metadata => self.draw_metadata(ui),
+                        Screen::MetadataReport => self.draw_metadata_report(ui),
                         Screen::History => self.draw_history(ui),
                         Screen::Settings => self.draw_settings(ctx, ui),
                     }
 
-                    ui.add_space(20.0);
+                    ui.add_space(18.0);
                     ui.label(RichText::new(&self.status_message).size(12.0).color(TEXT_TERTIARY));
                 });
             });
@@ -1119,18 +1068,34 @@ impl eframe::App for SmartCompressApp {
     }
 }
 
-/// Renders a Fluent / Liquid Glass card with a subtle 1px top-edge specular highlight.
+fn gate_row(ui: &mut egui::Ui, label: &str, status: GateStatus, note: Option<&str>) {
+    let (badge, color) = match status {
+        GateStatus::Pending => ("PENDING", TEXT_TERTIARY),
+        GateStatus::InProgress => ("RUNNING", ACCENT),
+        GateStatus::Passed => ("PASSED", EMERALD),
+        GateStatus::Failed => ("FAILED", DANGER),
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(badge).font(semibold_font(11.0)).color(color));
+        ui.label(RichText::new(label).color(TEXT_PRIMARY));
+    });
+    if let Some(n) = note {
+        ui.label(RichText::new(format!("    {n}")).size(11.5).color(TEXT_SECONDARY));
+    }
+    ui.add_space(4.0);
+}
+
 fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     let resp = egui::Frame::NONE
         .fill(GLASS_TILE)
         .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(13))
         .inner_margin(18)
         .show(ui, add_contents);
 
     let r = resp.response.rect;
     ui.painter().line_segment(
-        [egui::pos2(r.left() + 12.0, r.top() + 0.5), egui::pos2(r.right() - 12.0, r.top() + 0.5)],
+        [egui::pos2(r.left() + 14.0, r.top() + 0.5), egui::pos2(r.right() - 14.0, r.top() + 0.5)],
         Stroke::new(1.0_f32, GLASS_SPECULAR),
     );
 }
@@ -1138,24 +1103,34 @@ fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 fn fluent_primary_btn(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).font(semibold_font(13.0)).color(ACCENT_INK))
         .fill(ACCENT)
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(132.0, 34.0))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(128.0, 34.0))
 }
 
 fn fluent_secondary_btn(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).font(semibold_font(13.0)).color(TEXT_PRIMARY))
         .fill(GLASS_TILE)
         .stroke(Stroke::new(1.0_f32, GLASS_BORDER))
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(132.0, 34.0))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(128.0, 34.0))
 }
 
-fn kv_row(ui: &mut egui::Ui, key: &str, value: &str) {
+fn kv_pair(ui: &mut egui::Ui, key: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{key}:")).font(semibold_font(13.0)).color(TEXT_TERTIARY));
+        ui.label(RichText::new(format!("{key}:")).font(semibold_font(12.5)).color(TEXT_TERTIARY));
         ui.label(RichText::new(value).color(TEXT_PRIMARY));
     });
-    ui.add_space(4.0);
+}
+
+fn format_duration(seconds: f64) -> String {
+    let secs = seconds.max(0.0).round() as u64;
+    let m = secs / 60;
+    let s = secs % 60;
+    if m >= 60 {
+        format!("{}h {:02}m {:02}s", m / 60, m % 60, s)
+    } else {
+        format!("{m}:{s:02} min")
+    }
 }
 
 fn display_font(size: f32) -> FontId {
@@ -1180,20 +1155,9 @@ fn install_rustyfiles_fonts(ctx: &egui::Context) {
         "bricolage_semibold".to_owned(),
         FontData::from_static(include_bytes!("../assets/fonts/BricolageGrotesque-SemiBold.otf")).into(),
     );
-
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "inal_regular".to_owned());
-
-    fonts
-        .families
-        .insert(FontFamily::Name("semibold".into()), vec!["inal_semibold".to_owned()]);
-    fonts
-        .families
-        .insert(FontFamily::Name("display".into()), vec!["bricolage_semibold".to_owned(), "inal_semibold".to_owned()]);
-
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "inal_regular".to_owned());
+    fonts.families.insert(FontFamily::Name("semibold".into()), vec!["inal_semibold".to_owned()]);
+    fonts.families.insert(FontFamily::Name("display".into()), vec!["bricolage_semibold".to_owned(), "inal_semibold".to_owned()]);
     ctx.set_fonts(fonts);
 }
 
@@ -1204,9 +1168,9 @@ fn apply_fluent_glass_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.widgets.noninteractive.bg_fill = GLASS_TILE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+    visuals.widgets.inactive.bg_fill = premul(255, 255, 255, 18);
     visuals.widgets.hovered.bg_fill = GLASS_HOVER;
-    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
+    visuals.widgets.active.bg_fill = premul(255, 255, 255, 30);
     visuals.selection.bg_fill = ACCENT;
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_INK);
     ctx.set_visuals(visuals);
@@ -1215,9 +1179,9 @@ fn apply_fluent_glass_theme(ctx: &egui::Context, mode: ThemeMode) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SmartCompress — Fluent Glass (Pure Rust)")
-            .with_inner_size([1160.0, 760.0])
-            .with_min_inner_size([840.0, 560.0]),
+            .with_title("SmartCompress")
+            .with_inner_size([1120.0, 740.0])
+            .with_min_inner_size([820.0, 540.0]),
         ..Default::default()
     };
     eframe::run_native(

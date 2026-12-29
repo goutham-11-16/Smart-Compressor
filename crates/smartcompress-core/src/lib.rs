@@ -1,5 +1,6 @@
 pub use compression_engine::{
-    CompressionEstimate, CompressionMode, CompressionStrategy, ManualOptions, QualityProfile,
+    CompressionEstimate, CompressionMode, CompressionStrategy, EncodingProgress, ManualOptions,
+    QualityProfile,
 };
 pub use hardware_detection::{CodecFamily, EncoderInfo, HardwareBackend, SystemCapabilities};
 pub use job_manager::{JobManager, JobRecord, JobStatus, JobWorkspace};
@@ -157,6 +158,14 @@ pub fn start_compression(
     request: &CompressionRequest,
     manager: &JobManager,
 ) -> Result<CompressionOutcome, CoreError> {
+    start_compression_with_progress(request, manager, None)
+}
+
+pub fn start_compression_with_progress(
+    request: &CompressionRequest,
+    manager: &JobManager,
+    on_progress: Option<&mut dyn FnMut(EncodingProgress)>,
+) -> Result<CompressionOutcome, CoreError> {
     // Safety rule: never overwrite the original source file.
     if paths_match(&request.input_path, &request.output_path) {
         return Err(CoreError::OverwriteRefused(request.input_path.display().to_string()));
@@ -205,9 +214,9 @@ pub fn start_compression(
         request.manual.as_ref(),
     )?;
 
-    // Stage E: Encode to temporary file
+    // Stage E: Encode to temporary file with real-time progress
     manager.update_status(&job.id, JobStatus::Encoding, None);
-    let enc_result = match compression_engine::encode_video(
+    let enc_result = match compression_engine::encode_video_with_progress(
         &request.input_path,
         &ws.temp_output,
         &source_analysis,
@@ -215,6 +224,7 @@ pub fn start_compression(
         &strategy,
         request.include_gps,
         cancel_token.as_deref(),
+        on_progress,
     ) {
         Ok(r) => r,
         Err(e) => {

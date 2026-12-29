@@ -13,5 +13,6 @@ eframe = { version = "0.31", default-features = true, features = ["glow", "x11",
 egui = "0.31"
 smartcompress-core.workspace = true
 google-photos.workspace = true
+rfd = "0.15"
 serde.workspace = true
 serde_json.workspace = true
